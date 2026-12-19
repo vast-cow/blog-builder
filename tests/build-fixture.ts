@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +33,11 @@ export async function createBuildFixture(t: TestContext, includeArticles = false
     build(args: string[] = [], path = process.env.PATH) {
       return spawnSync(process.execPath, ["src/build/main.ts", ...args], {
         cwd: directory, env: { ...process.env, PATH: path }, encoding: "utf8", timeout: 110_000,
+      });
+    },
+    startBuild(args: string[] = []) {
+      return spawn(process.execPath, ["src/build/main.ts", ...args], {
+        cwd: directory, stdio: ["ignore", "pipe", "pipe"],
       });
     },
   };

@@ -120,7 +120,10 @@ function hashedName(stem: string, json: string): string {
   return `${stem}-${contentHash(json)}.json`;
 }
 
-export async function writeSearchData(directory: string, documents: SegmentedDocument[], display: DisplayDocument[]) {
+export async function writeSearchData(
+  directory: string, documents: SegmentedDocument[], display: DisplayDocument[], signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
   const ordered = display.toSorted((a, b) => Date.parse(b.published) - Date.parse(a.published)).reverse();
   const ids = new Map(ordered.map(({ id }, index) => [id, index]));
   if (ids.size !== ordered.length || documents.length !== ordered.length ||
@@ -135,6 +138,7 @@ export async function writeSearchData(directory: string, documents: SegmentedDoc
   const details = ordered.map(({ title, description, url }) => ({ title, description, url }));
   await mkdir(directory, { recursive: true });
   async function writeHashed(stem: string, value: unknown) {
+    signal?.throwIfAborted();
     const json = JSON.stringify(value);
     const file = hashedName(stem, json);
     await writeFile(join(directory, file), json);
@@ -152,12 +156,15 @@ export async function writeSearchData(directory: string, documents: SegmentedDoc
     files.details.push(await writeHashed("details", details.slice(i, i + detailsShardSize)));
   }
   for (const kind of searchKinds) {
+    signal?.throwIfAborted();
     for (const { shard, json } of splitIndex(indexed, kind)) {
+      signal?.throwIfAborted();
       files[kind].push(shard);
       await writeFile(join(directory, shard.file), json);
     }
   }
   const manifest: SearchManifest = { ...files, generation: contentHash(JSON.stringify(files)) };
+  signal?.throwIfAborted();
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest));
   return manifest;
 }

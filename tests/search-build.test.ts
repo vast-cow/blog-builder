@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { lstat, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { search } from "../site.config.ts";
 import { findBrowsers } from "../src/search/browsers.ts";
 import type { SearchConfig } from "../src/search/browsers.ts";
@@ -51,6 +55,186 @@ function searchArticle(id: string, body: string): SearchDocument {
 }
 
 const cacheName = (id: string) => createHash("sha256").update(id).digest("hex") + ".json";
+
+async function interruptionFixture(t: TestContext) {
+  const fixture = await createBuildFixture(t);
+  const browser = join(fixture.directory, "browser");
+  await fixture.configure({ ...config, browsers: { ...disabled, chrome: browser } });
+  await writeBrowser(browser, respond);
+  await writeFile(join(fixture.posts, "first.md"), article("Published text"));
+  const result = fixture.build();
+  assert.equal(result.status, 0, result.stderr);
+  const preserved = [
+    join(fixture.output, "first.html"),
+    join(fixture.output, "search/manifest.json"),
+    join(fixture.cache, "search/chrome", cacheName("first")),
+    join(fixture.cache, "search/icu4x", cacheName("first")),
+  ];
+  const snapshot = () => Promise.all(preserved.map((path) => readFile(path, "utf8")));
+  const before = await snapshot();
+  const assertPreserved = async () => {
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual((await readdir(fixture.cache)).sort(), ["render", "search"]);
+  };
+  return { ...fixture, browser, assertPreserved };
+}
+
+function runningBuild(t: TestContext, fixture: Awaited<ReturnType<typeof createBuildFixture>>) {
+  const child = fixture.startBuild();
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  const finished = once(child, "close").then(([code, signal]) => ({ code, signal, stdout, stderr }));
+  t.after(async () => {
+    child.kill("SIGKILL");
+    await finished;
+  });
+  return {
+    child, finished,
+    async waitFor(path: string, withContents = false) {
+      for (let attempt = 0; attempt < 500 && child.exitCode === null && child.signalCode === null; attempt++) {
+        try {
+          const contents = await readFile(path, "utf8");
+          if (contents || !withContents) return contents;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        await delay(20);
+      }
+      assert.fail(`Timed out waiting for ${path}\n${stdout}\n${stderr}`);
+    },
+  };
+}
+
+test("SIGINT lets active rendering finish before releasing the build and clean lock", { timeout: 30_000 }, async (t) => {
+  const fixture = await interruptionFixture(t);
+  const { directory, cache, posts } = fixture;
+  await writeFile(join(posts, "second.md"), article("Unpublished text"));
+  const ready = join(directory, "rendering");
+  const interrupted = join(directory, "interrupted");
+  const resume = join(directory, "resume-rendering");
+  const completed = join(directory, "render-write-completed");
+  const main = join(directory, "src/build/main.ts");
+  const source = await readFile(main, "utf8");
+  const render = "const body = await renderArticle(article, renderers);";
+  assert.ok(source.includes(render));
+  await writeFile(main, source.replace(render, `
+      const { existsSync, writeFileSync } = await import("node:fs");
+      const { setTimeout: delay } = await import("node:timers/promises");
+      process.once("SIGINT", () => writeFileSync(${JSON.stringify(interrupted)}, ""));
+      await writeFile(${JSON.stringify(ready)}, "");
+      while (!existsSync(${JSON.stringify(resume)})) await delay(10);
+      ${render}
+      await writeFile(join(work, "render-finishing.tmp"), "completed write");
+      await writeFile(${JSON.stringify(completed)}, "");`));
+  const running = runningBuild(t, fixture);
+  await running.waitFor(ready);
+  assert.ok(running.child.kill("SIGINT"));
+  await running.waitFor(interrupted);
+  for (const command of ["main", "clean"]) {
+    const competing = spawnSync(process.execPath, [`src/build/${command}.ts`], { cwd: directory, encoding: "utf8" });
+    assert.equal(competing.status, 1, competing.error?.message ?? competing.stderr);
+    assert.match(competing.stderr, /^A build or clean is already in progress\./);
+  }
+  assert.ok((await readdir(cache)).some((name) => name.startsWith("build-")));
+  await writeFile(resume, "");
+  const result = await running.finished;
+  assert.equal(result.code, 130, result.stderr);
+  assert.equal(result.signal, null);
+  assert.equal(result.stderr.trim(), "Build interrupted by SIGINT.");
+  assert.equal(await readFile(completed, "utf8"), "");
+  await fixture.assertPreserved();
+});
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  test(`${signal} stops the search browser and allows the next build`, { timeout: 30_000 }, async (t) => {
+    const fixture = await interruptionFixture(t);
+    const { browser, directory, posts } = fixture;
+    const ready = join(directory, "searching");
+    await writeFile(join(posts, "second.md"), article("Unpublished text"));
+    await writeBrowser(browser, browserRequests + `
+      await (await next()).json();
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(${JSON.stringify(ready)}, String(process.pid));
+      setTimeout(() => process.exit(1), 15_000);
+    `);
+    const running = runningBuild(t, fixture);
+    const browserPid = Number(await running.waitFor(ready, true));
+    assert.ok(Number.isSafeInteger(browserPid) && browserPid > 0);
+    assert.ok(running.child.kill(signal));
+    const result = await running.finished;
+    assert.equal(result.code, signal === "SIGINT" ? 130 : 143, result.stderr);
+    assert.equal(result.signal, null);
+    assert.equal(result.stderr.trim(), `Build interrupted by ${signal}.`);
+    assert.throws(() => process.kill(browserPid, 0), { code: "ESRCH" });
+    await fixture.assertPreserved();
+
+    await writeBrowser(browser, respond);
+    const rebuilt = fixture.build();
+    assert.equal(rebuilt.status, 0, rebuilt.stderr);
+    assert.match(rebuilt.stdout, /Built 2 articles/);
+  });
+}
+
+test("a Linux build recovers the previous dist after SIGKILL during publication", {
+  timeout: 30_000, skip: process.platform !== "linux",
+}, async (t) => {
+  const fixture = await interruptionFixture(t);
+  const { directory, cache, output, browser, posts } = fixture;
+  const main = join(directory, "src/build/main.ts");
+  const ready = join(directory, "previous-moved");
+  const source = await readFile(main, "utf8");
+  const moved = "await rename(output, previous);";
+  assert.ok(source.includes(moved));
+  await writeFile(main, source.replace(moved, `${moved}
+    await writeFile(${JSON.stringify(ready)}, previous);
+    await new Promise(() => setInterval(() => {}, 1000));`));
+  await writeFile(join(posts, "second.md"), article("Unpublished text"));
+  const running = runningBuild(t, fixture);
+  const backup = await running.waitFor(ready, true);
+  await assert.rejects(lstat(output), { code: "ENOENT" });
+  assert.ok((await lstat(backup)).isDirectory());
+  assert.ok(running.child.kill("SIGKILL"));
+  assert.equal((await running.finished).signal, "SIGKILL");
+
+  await writeFile(main, source);
+  await fixture.configure(config);
+  const recovered = fixture.build();
+  assert.equal(recovered.status, 1, recovered.stderr);
+  assert.match(recovered.stderr, /All search browsers are disabled/);
+  await fixture.assertPreserved();
+  await assert.rejects(lstat(backup), { code: "ENOENT" });
+
+  await fixture.configure({ ...config, browsers: { ...disabled, chrome: browser } });
+  const rebuilt = fixture.build();
+  assert.equal(rebuilt.status, 0, rebuilt.stderr);
+  assert.match(rebuilt.stdout, /Built 2 articles/);
+  assert.deepEqual((await readdir(cache)).sort(), ["render", "search"]);
+
+  const cleaned = spawnSync(process.execPath, ["src/build/clean.ts"], { cwd: directory, encoding: "utf8" });
+  assert.equal(cleaned.status, 0, cleaned.error?.message ?? cleaned.stderr);
+  await assert.rejects(lstat(output), { code: "ENOENT" });
+  await assert.rejects(lstat(cache), { code: "ENOENT" });
+});
+
+test("recovery leaves multiple possible backups in place for build and clean", async (t) => {
+  const { directory, output, cache, build } = await createBuildFixture(t);
+  const candidates = ["build-first", "build-second"].map((name) => join(cache, name, "previous"));
+  for (const path of candidates) {
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "index.html"), path);
+  }
+  for (const attempt of [build(), spawnSync(process.execPath, ["src/build/clean.ts"], { cwd: directory, encoding: "utf8" })]) {
+    assert.equal(attempt.status, 1, attempt.error?.message ?? attempt.stderr);
+    assert.match(attempt.stderr, /Cannot restore dist\/ because multiple previous builds are available/);
+    for (const path of candidates) {
+      assert.ok(attempt.stderr.includes(path));
+      assert.equal(await readFile(join(path, "index.html"), "utf8"), path);
+    }
+    await assert.rejects(lstat(output), { code: "ENOENT" });
+  }
+});
 
 test("search generations are deterministic and track metadata and index changes", async (t) => {
   const { output } = await createBuildFixture(t);
@@ -116,6 +300,11 @@ test("browser configuration failures and invalid responses preserve published ou
   const wrapper = join(directory, "browser");
   const detected = join(directory, "google-chrome");
   await symlink(process.execPath, detected);
+  if (process.platform === "linux") {
+    const flock = spawnSync("sh", ["-c", "command -v flock"], { encoding: "utf8" });
+    assert.equal(flock.status, 0, flock.stderr);
+    await symlink(flock.stdout.trim(), join(directory, "flock"));
+  }
   const attempts = [
     { browsers: disabled, error: /all search browsers are disabled/i },
     { browsers: { ...disabled, firefox: true }, path: directory, error: /Missing search browser requirements: firefox/ },
