@@ -12,8 +12,16 @@ import { parseArticle, renderArticle, walk } from "../src/markdown/markdown.ts";
 import { createRenderers } from "../src/markdown/renderers.ts";
 import { createUnsplitIndex, splitIndex } from "../src/search/build.ts";
 import { restoreIndex, searchIndexes, searchShards } from "../src/search/engine.ts";
-import { tokenize } from "../src/search/tokenize.ts";
+import { createIntlTokenizer } from "../src/search/tokenize.ts";
+import { createIcuTokenizer } from "../src/search/tokenize-icu.ts";
 import type { SearchDocument, SearchManifest } from "../src/search/types.ts";
+
+const tokenize = createIntlTokenizer();
+const tokenizeIcu = createIcuTokenizer();
+
+function searchDocument(id: string, fields: Partial<SearchDocument>): SearchDocument {
+  return { id, title: "", headings: "", description: "", body: "", code: "", language: "en", ...fields };
+}
 
 function sample(body = "", filename = "sample-en.md", date = "2026-04-13T12:15:00", extra = ""): Post {
   return parsePost(filename, [
@@ -100,23 +108,39 @@ $$z^2$$
   }
 });
 
-test("ICU4X segments mixed text and keeps technical terms intact", () => {
-  assert.deepEqual(tokenize("ＤＮＳ 構築、Ｌｉｎｕｘ。"), ["dns", "構築", "linux"]);
-  assert.deepEqual(tokenize("C++ --import .gitignore /etc/hosts systemd-resolved"), [
-    "c++", "--import", ".gitignore", "/etc/hosts", "systemd-resolved",
-  ]);
-  assert.deepEqual(tokenize("systemd-resolved", true), ["systemd-resolved", "systemd", "resolved"]);
-  assert.deepEqual(tokenize("日本語abc漢字"), ["日本語", "abc", "漢字"]);
+test("both segmenters handle mixed text and preserve technical terms", () => {
+  for (const segment of [tokenize, tokenizeIcu]) {
+    assert.deepEqual(segment("ＤＮＳ 構築、Ｌｉｎｕｘ。"), ["dns", "構築", "linux"]);
+    assert.deepEqual(segment("C++ --import .gitignore /etc/hosts systemd-resolved"), [
+      "c++", "--import", ".gitignore", "/etc/hosts", "systemd-resolved",
+    ]);
+    assert.deepEqual(segment("systemd-resolved", true), ["systemd-resolved", "systemd", "resolved"]);
+    assert.deepEqual(segment("日本語abc漢字"), ["日本語", "abc", "漢字"]);
+    assert.deepEqual(segment("++ $@"), []);
+  }
+});
+
+test("both index layouts retain the maximum token count across the two segmenters per field", () => {
+  const title = "すもももももももものうち も DNS ＤＮＳ";
+  assert.notDeepEqual(tokenize(title), tokenizeIcu(title));
+  const documents = [searchDocument("a", { title, body: "DNS", language: "ja" })];
+  const unsplit = createUnsplitIndex(documents, "text").toJSON();
+  const split = splitIndex(documents, "text", 200).map(({ json }) => restoreIndex("text", json).toJSON());
+  assert.ok(split.length > 1);
+  for (const indexes of [[unsplit], split]) {
+    const postings = new Map(indexes.flatMap(({ index }) => index));
+    assert.deepEqual(postings.get("dns"), { 0: { 0: 2 }, 3: { 0: 1 } });
+    assert.deepEqual(postings.get("も"), { 0: { 0: 6 } });
+    assert.deepEqual(postings.get("もも"), { 0: { 0: 3 } });
+  }
 });
 
 test("split search preserves ranking, cross-index AND, and code opt-in", async () => {
-  const document = (id: string, fields: Partial<SearchDocument>): SearchDocument =>
-    ({ id, title: "", headings: "", description: "", body: "", code: "", language: "en", ...fields });
   const documents = [
-    document("a", { title: "WSL", body: "DNS systemd-resolved", code: "--import" }),
-    document("b", { title: "WSL2", body: "DNS 構築" }),
-    document("c", { headings: "WSL", body: "C++ 日本語" }),
-    document("d", { title: "DNS", body: "DNS 構成", code: "--import" }),
+    searchDocument("a", { title: "WSL", body: "DNS systemd-resolved", code: "--import" }),
+    searchDocument("b", { title: "WSL2", body: "DNS 構築" }),
+    searchDocument("c", { headings: "WSL", body: "C++ 日本語" }),
+    searchDocument("d", { title: "DNS", body: "DNS 構成", code: "--import" }),
   ];
   const text = splitIndex(documents, "text", 180);
   const code = splitIndex(documents, "code", 180);
@@ -194,15 +218,17 @@ test("the corpus builds with stable sources, native SVG and equivalent search sh
   }
   for (const query of ["Linux", "DNS 構築", "systemd 構", "C++", "WSL --import", ".gitignore", "/etc/hosts",
     "systemd-resolved", "bash apt", "Python スクリプト", "構"]) {
-    for (const includeCode of [true, false]) {
-      const terms = tokenize(query);
-      const actual = await searchShards(manifest, async (_, shard) => shards.get(shard.file), terms, includeCode);
-      const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
-        useCode ? [unsplit.text, unsplit.code] : [unsplit.text]);
-      const order = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
-      assert.deepEqual(actual.sort(order), expected.sort(order), query);
-      if (["Linux", "DNS 構築", "systemd 構", "C++"].includes(query)) {
-        assert.ok(actual.length > 0, query);
+    for (const segment of [tokenize, tokenizeIcu]) {
+      for (const includeCode of [true, false]) {
+        const terms = segment(query);
+        const actual = await searchShards(manifest, async (_, shard) => shards.get(shard.file), terms, includeCode);
+        const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
+          useCode ? [unsplit.text, unsplit.code] : [unsplit.text]);
+        const order = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+        assert.deepEqual(actual.sort(order), expected.sort(order), query);
+        if (["Linux", "DNS 構築", "systemd 構", "C++"].includes(query)) {
+          assert.ok(actual.length > 0, query);
+        }
       }
     }
   }

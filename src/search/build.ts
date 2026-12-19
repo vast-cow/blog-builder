@@ -4,20 +4,37 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { createIndex, fieldsFor } from "./engine.ts";
 import type { IndexedDocument } from "./engine.ts";
-import { tokenize } from "./tokenize.ts";
+import { createIntlTokenizer } from "./tokenize.ts";
+import { createIcuTokenizer } from "./tokenize-icu.ts";
 import type { DisplayDocument, SearchDocument, SearchKind, SearchManifest, SearchShard } from "./types.ts";
 
 const targetSize = 64 * 1024;
+const tokenizeIntl = createIntlTokenizer();
+const tokenizeIcu = createIcuTokenizer();
 type Field = ReturnType<typeof fieldsFor>[number];
 type Posting = { id: string; field: Field; count: number };
+
+function countTokens(tokens: string[]) {
+  const counts = new Map<string, number>();
+  for (const term of tokens) counts.set(term, (counts.get(term) ?? 0) + 1);
+  return counts;
+}
+
+function mergedTokenCounts(text: string) {
+  const counts = countTokens(tokenizeIntl(text, true));
+  for (const [term, count] of countTokens(tokenizeIcu(text, true))) {
+    counts.set(term, Math.max(counts.get(term) ?? 0, count));
+  }
+  return counts;
+}
+
+const repeatToken = (term: string, count: number) => (term + " ").repeat(count).trimEnd();
 
 function vocabularyFor(documents: readonly SearchDocument[], kind: SearchKind): Map<string, Posting[]> {
   const vocabulary = new Map<string, Posting[]>();
   for (const document of documents) {
     for (const field of fieldsFor(kind)) {
-      const counts = new Map<string, number>();
-      for (const term of tokenize(document[field], true)) counts.set(term, (counts.get(term) ?? 0) + 1);
-      for (const [term, count] of counts) {
+      for (const [term, count] of mergedTokenCounts(document[field])) {
         const posting = { id: document.id, field, count };
         const entries = vocabulary.get(term);
         if (entries) entries.push(posting);
@@ -37,7 +54,7 @@ function serializeSlice(kind: SearchKind, range: string[], vocabulary: Map<strin
         document = { id };
         documents.set(id, document);
       }
-      const tokens = (term + " ").repeat(count).trimEnd();
+      const tokens = repeatToken(term, count);
       document[field] = document[field] ? `${document[field]} ${tokens}` : tokens;
     }
   }
@@ -47,7 +64,10 @@ function serializeSlice(kind: SearchKind, range: string[], vocabulary: Map<strin
 export function createUnsplitIndex(documents: readonly SearchDocument[], kind: SearchKind) {
   return createIndex(kind, documents.map((document) => {
     const indexed: IndexedDocument = { id: document.id };
-    for (const field of fieldsFor(kind)) indexed[field] = tokenize(document[field], true).join(" ");
+    for (const field of fieldsFor(kind)) {
+      indexed[field] = [...mergedTokenCounts(document[field])]
+        .map(([term, count]) => repeatToken(term, count)).join(" ");
+    }
     return indexed;
   }));
 }
