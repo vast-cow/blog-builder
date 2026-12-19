@@ -1,0 +1,15 @@
+import type { SearchHit } from "../search/engine.ts";
+import type { SearchManifest } from "../search/types.ts";
+
+export interface WorkerRequest {
+  id: number;
+  query: string;
+  includeCode: boolean;
+  base: string;
+  manifest: SearchManifest;
+}
+
+export type WorkerResponse =
+  | { ready: true }
+  | { id: number; hits: SearchHit[] }
+  | { id: number; error: string };
