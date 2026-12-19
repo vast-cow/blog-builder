@@ -4,7 +4,6 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { spawnSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
 import { search, siteBase } from "../site.config.ts";
 import { articleFilename, articleUrl, assertUniqueOutputs, listFilename, loadPosts, pageSize, parsePost } from "../src/build/posts.ts";
@@ -18,6 +17,7 @@ import type { DisplayDocument, SearchManifest, SegmentedDocument } from "../src/
 import { articlePage, publicPath } from "../src/templates/pages.ts";
 import { findTitleMatches, orderSearchResults } from "../src/client/search-results.ts";
 import { checkBrowserSearch } from "./browser-search.ts";
+import { createBuildFixture } from "./build-fixture.ts";
 
 function searchDocument(id: string, fields: Partial<SegmentedDocument>): SegmentedDocument {
   return { id, title: [], headings: [], description: [], body: [], code: [], ...fields };
@@ -180,19 +180,28 @@ test("split search preserves ranking, cross-index AND, and code opt-in", async (
   }
 });
 
-test("the corpus builds with stable sources, native SVG and equivalent browser search rankings", { timeout: 150_000 }, async () => {
-  const posts = await loadPosts("posts");
+test("malformed code fences report mismatched and unclosed delimiters", () => {
+  const warnings: string[] = [];
+  parseArticle(sample(["```bash", "echo example", "~~~"].join("\n")), (warning) => warnings.push(warning));
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /mismatched closing code fence/);
+  assert.match(warnings[1], /unclosed code fence/);
+});
+
+test("the fixture articles build with stable sources, native SVG and equivalent browser search rankings", { timeout: 150_000 }, async (t) => {
+  const { posts: input, output, work: workDirectory, build } = await createBuildFixture(t, true);
+  const posts = await loadPosts(input);
+  assert.ok(posts.length > pageSize, "The fixture must exercise pagination");
   const base = siteBase();
   const pages = Math.ceil(posts.length / pageSize);
   const urls = posts.map(({ id }) => publicPath(base, articleUrl(id)));
   const hash = async (filename: string) =>
-    createHash("sha256").update(await readFile(join("posts", filename))).digest("hex");
+    createHash("sha256").update(await readFile(join(input, filename))).digest("hex");
   const before = await Promise.all(posts.map((post) => hash(post.filename)));
-  const result = spawnSync(process.execPath, ["src/build/main.ts"], { encoding: "utf8", timeout: 110_000 });
+  const result = build();
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stderr, /:183: mismatched closing code fence/);
-  assert.doesNotMatch(result.stderr, /mathjax|could not render|parse error/i);
-  const files = await readdir("dist");
+  assert.equal(result.stderr, "");
+  const files = await readdir(output);
   assert.deepEqual(files.filter((file) => file.endsWith(".html")).sort(),
     ["404.html", ...posts.map(({ id }) => articleFilename(id)),
       ...Array.from({ length: pages }, (_, index) => listFilename(index + 1))].sort());
@@ -200,68 +209,59 @@ test("the corpus builds with stable sources, native SVG and equivalent browser s
   assert.deepEqual(await Promise.all(posts.map((post) => hash(post.filename))), before);
   const listedUrls = [];
   for (let page = 1; page <= pages; page++) {
-    const html = await readFile(join("dist", listFilename(page)), "utf8");
+    const html = await readFile(join(output, listFilename(page)), "utf8");
     assert.doesNotMatch(html, /article-filter|data-list-template|search-language|language-tag|\?lang=/);
     listedUrls.push(...Array.from(html.matchAll(/<h2><a href="([^"]+)">/g), (match) => match[1]));
   }
   assert.deepEqual(listedUrls, urls);
-  for (const post of posts.filter((entry) => entry.id.includes("coarse-graining"))) {
-    const html = await readFile(join("dist", articleFilename(post.id)), "utf8");
-    assert.equal((html.match(/class="math math-display"/g) ?? []).length, 63, post.filename);
-    assert.equal((html.match(/class="math math-inline"/g) ?? []).length, 48, post.filename);
-  }
-  for (const post of posts.filter((entry) => entry.id.includes("split-horizon"))) {
-    const html = await readFile(join("dist", articleFilename(post.id)), "utf8");
-    assert.equal((html.match(/<svg[^>]+data-mermaid-version/g) ?? []).length, 12, post.filename);
-  }
-  const feed = await readFile("dist/feed.xml", "utf8");
+  const featured = await readFile(join(output, articleFilename("Linux DNS #+ 日本語")), "utf8");
+  assert.match(featured, /class="math math-display"/);
+  assert.match(featured, /class="math math-inline"/);
+  assert.match(featured, /<svg[^>]+data-mermaid-version/);
+  assert.match(featured, /class="shiki/);
+  const feed = await readFile(join(output, "feed.xml"), "utf8");
   assert.equal((feed.match(/<item>/g) ?? []).length, 20);
-  const sitemap = await readFile("dist/sitemap.xml", "utf8");
+  const sitemap = await readFile(join(output, "sitemap.xml"), "utf8");
   assert.equal((sitemap.match(/<loc>/g) ?? []).length, posts.length + pages);
 
-  const manifest: SearchManifest = JSON.parse(await readFile("dist/search/manifest.json", "utf8"));
-  const display: DisplayDocument[] = JSON.parse(await readFile(join("dist/search", manifest.documents), "utf8"));
+  const manifest: SearchManifest = JSON.parse(await readFile(join(output, "search/manifest.json"), "utf8"));
+  const display: DisplayDocument[] = JSON.parse(await readFile(join(output, "search", manifest.documents), "utf8"));
   assert.deepEqual(display.map(({ id, url }) => ({ id, url })), posts.map(({ id }, index) => ({ id, url: urls[index] })));
   assert.ok(display.every((document) => !("language" in document)));
   const searchDocs = posts.map((post) => parseArticle(post, () => {}).search);
-  const workDirectory = await mkdtemp(join(tmpdir(), "blog-search-test-"));
-  const assets = await readdir("dist/assets");
+  const assets = await readdir(join(output, "assets"));
   assert.ok(!assets.some((file) => /icu|\.wasm$/i.test(file)));
   const shards = new Map();
   for (const kind of ["text", "code"] as const) {
     for (const [i, shard] of manifest[kind].entries()) {
       assert.equal(shard.end, manifest[kind][i + 1]?.start ?? null);
       assert.match(shard.file, new RegExp(`^${kind}-[a-f0-9]{16}\\.json$`));
-      const json = await readFile(join("dist/search", shard.file), "utf8");
+      const json = await readFile(join(output, "search", shard.file), "utf8");
       assert.equal(shard.size, gzipSync(json).length);
       assert.ok(shard.size <= 64 * 1024);
       shards.set(shard.file, restoreIndex(kind, json));
     }
   }
-  try {
-    const mixed = "ＤＮＳ Ｌｉｎｕｘ C++ .gitignore /etc/hosts --import example.com 1,234.5 日本語 ÉCOLE Σ ++ もも";
-    const sample = { id: "segmentation-example", title: mixed, description: "", headings: "", body: "", code: "" };
-    const batches = await collectSegmentations([...searchDocs, sample], { ...search, cache: false }, {
-      cacheDirectory: join(workDirectory, "cache"), workDirectory,
-    });
-    const combined = combineSegmentations(batches.map((batch) => batch.slice(0, -1)));
-    const unsplit = { text: createUnsplitIndex(combined, "text"), code: createUnsplitIndex(combined, "code") };
-    const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
-    for (const [index, browser] of (await checkBrowserSearch(search, base, workDirectory, mixed)).entries()) {
-      assert.deepEqual(batches[index].at(-1)?.title, browser.sample, browser.name);
-      for (const { query, terms, includeCode, order, urls: observed } of browser.searches) {
-        const actual = await searchShards(manifest, async (_, shard) => shards.get(shard.file), terms, includeCode);
-        const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
-          useCode ? [unsplit.text, unsplit.code] : [unsplit.text]);
-        assert.deepEqual(actual.sort(byId), expected.sort(byId), `${browser.name}: ${query}`);
-        const titles = findTitleMatches(display, query);
-        const expectedUrls = orderSearchResults(display, titles, expected, order).map(({ url }) => url);
-        assert.deepEqual(observed, expectedUrls, `${browser.name}: ${query}, ${order}`);
-      }
-      assert.deepEqual(browser.fallback.urls, findTitleMatches(display, browser.fallback.query).map(({ url }) => url));
-      assert.ok(!browser.fallback.loadedFullText, browser.name);
+  const mixed = "ＤＮＳ Ｌｉｎｕｘ C++ .gitignore /etc/hosts --import example.com 1,234.5 日本語 ÉCOLE Σ ++ もも";
+  const sample = { id: "segmentation-example", title: mixed, description: "", headings: "", body: "", code: "" };
+  const batches = await collectSegmentations([...searchDocs, sample], { ...search, cache: false }, {
+    cacheDirectory: join(workDirectory, "cache"), workDirectory,
+  });
+  const combined = combineSegmentations(batches.map((batch) => batch.slice(0, -1)));
+  const unsplit = { text: createUnsplitIndex(combined, "text"), code: createUnsplitIndex(combined, "code") };
+  const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+  for (const [index, browser] of (await checkBrowserSearch(search, base, output, workDirectory, mixed)).entries()) {
+    assert.deepEqual(batches[index].at(-1)?.title, browser.sample, browser.name);
+    for (const { query, terms, includeCode, order, urls: observed } of browser.searches) {
+      const actual = await searchShards(manifest, async (_, shard) => shards.get(shard.file), terms, includeCode);
+      const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
+        useCode ? [unsplit.text, unsplit.code] : [unsplit.text]);
+      assert.deepEqual(actual.sort(byId), expected.sort(byId), `${browser.name}: ${query}`);
+      const titles = findTitleMatches(display, query);
+      const expectedUrls = orderSearchResults(display, titles, expected, order).map(({ url }) => url);
+      assert.deepEqual(observed, expectedUrls, `${browser.name}: ${query}, ${order}`);
     }
-  } finally {
-    await rm(workDirectory, { recursive: true, force: true });
+    assert.deepEqual(browser.fallback.urls, findTitleMatches(display, browser.fallback.query).map(({ url }) => url));
+    assert.ok(!browser.fallback.loadedFullText, browser.name);
   }
 });

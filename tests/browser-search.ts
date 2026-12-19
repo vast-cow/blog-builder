@@ -84,8 +84,8 @@ const mediaTypes: Record<string, string> = {
   ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".json": "application/json",
 };
 
-export async function checkBrowserSearch(config: SearchConfig, base: URL, work: string, mixed: string) {
-  const html = (await readFile("dist/index.html", "utf8"))
+export async function checkBrowserSearch(config: SearchConfig, base: URL, output: string, work: string, mixed: string) {
+  const html = (await readFile(join(output, "index.html"), "utf8"))
     .replaceAll(`"${base.pathname}assets/`, '"./assets/')
     .replace(`"${base.pathname}search/manifest.json"`, '"./search/manifest.json"');
   const browsers = await findBrowsers(config);
@@ -134,7 +134,7 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, work: 
         if (asset) {
           const [, mode, path] = asset;
           if (mode === "limited" && /^assets\/search-worker|^search\/(text|code)-/.test(path)) loadedFullText = true;
-          return reply(await readFile(join("dist", path), "utf8"), mediaTypes[extname(path)]);
+          return reply(await readFile(join(output, path), "utf8"), mediaTypes[extname(path)]);
         }
         response.writeHead(404).end();
       } catch {
