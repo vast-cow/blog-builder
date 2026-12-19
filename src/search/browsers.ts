@@ -18,6 +18,7 @@ const commands: Record<BrowserName, string[]> = {
   firefox: ["firefox"],
   webkitgtk: ["MiniBrowser"],
 };
+export const searchBrowserNames = Object.keys(commands) as BrowserName[];
 
 async function executable(path: string): Promise<boolean> {
   try {
@@ -49,7 +50,7 @@ async function findMiniBrowser() {
 }
 
 export async function findBrowsers(config: SearchConfig) {
-  const enabled = (Object.keys(commands) as BrowserName[]).filter((name) => config.browsers[name] !== false);
+  const enabled = searchBrowserNames.filter((name) => config.browsers[name] !== false);
   if (!enabled.length) throw new Error("All search browsers are disabled. Enable at least one browser.");
   const browsers: Browser[] = [];
   const missing: string[] = [];

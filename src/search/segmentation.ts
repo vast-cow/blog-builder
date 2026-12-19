@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { once } from "node:events";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { findBrowsers, withBrowser } from "./browsers.ts";
+import { findBrowsers, searchBrowserNames, withBrowser } from "./browsers.ts";
 import type { Browser, SearchConfig } from "./browsers.ts";
 import { isSearchToken } from "./tokenize.ts";
 import { searchFields } from "./types.ts";
@@ -14,6 +14,8 @@ import type { SearchDocument, SegmentedDocument } from "./types.ts";
 
 const cacheVersion = 1;
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+const cacheFilename = (id: string) => `${digest(id)}.json`;
+const cacheFilePattern = /^[a-f0-9]{64}\.json$/;
 const bundleEntry = new URL("./segment-page.ts", import.meta.url);
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -168,6 +170,45 @@ async function writeCache(path: string, key: string, document: SegmentedDocument
   }
 }
 
+async function isCacheDirectory(path: string) {
+  try {
+    return (await lstat(path)).isDirectory();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+export async function cleanSearchCache(directory: string, articleIds: readonly string[]) {
+  const valid = new Set(articleIds.map(cacheFilename));
+  let deleted = 0;
+  const warn = (error: unknown) => console.warn("Could not clean up the search cache.", error);
+  try {
+    if (await isCacheDirectory(directory)) {
+      for (const name of searchBrowserNames) {
+        const path = join(directory, name);
+        try {
+          if (!await isCacheDirectory(path)) continue;
+          for (const entry of await readdir(path, { withFileTypes: true })) {
+            if (!entry.isFile() || !cacheFilePattern.test(entry.name) || valid.has(entry.name)) continue;
+            try {
+              await unlink(join(path, entry.name));
+              deleted++;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") warn(error);
+            }
+          }
+        } catch (error) {
+          warn(error);
+        }
+      }
+    }
+  } catch (error) {
+    warn(error);
+  }
+  console.log(`Search cache cleanup: deleted ${deleted} obsolete file(s).`);
+}
+
 export async function collectSegmentations(
   documents: readonly SearchDocument[], config: SearchConfig,
   options: { cacheDirectory: string; workDirectory: string; refresh?: boolean; browsers?: Browser[] },
@@ -184,7 +225,7 @@ export async function collectSegmentations(
     })).outputFiles[0].text;
     const tokenizer = digest(script);
     const inputs = documents.map((source) => ({
-      source, filename: `${digest(source.id)}.json`, hash: digest(JSON.stringify(source)),
+      source, filename: cacheFilename(source.id), hash: digest(JSON.stringify(source)),
     }));
     const abort = new AbortController();
     let server: ReturnType<typeof serveSegmentation> | undefined;

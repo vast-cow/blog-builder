@@ -7,7 +7,7 @@ import { parseArticle, renderArticle } from "../markdown/markdown.ts";
 import { createRenderers } from "../markdown/renderers.ts";
 import { combineSegmentations, writeSearchData } from "../search/build.ts";
 import { findBrowsers } from "../search/browsers.ts";
-import { collectSegmentations } from "../search/segmentation.ts";
+import { cleanSearchCache, collectSegmentations } from "../search/segmentation.ts";
 import type { DisplayDocument } from "../search/types.ts";
 import { rss, sitemap } from "../templates/feeds.ts";
 import { articlePage, articlesPage, notFoundPage, publicPath } from "../templates/pages.ts";
@@ -16,6 +16,7 @@ import { articleFilename, articleUrl, listFilename, loadPosts, pageSize } from "
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const output = join(root, "dist");
 const cache = join(root, ".cache");
+const searchCache = join(cache, "search");
 const base = siteBase();
 
 async function writeAssets(directory: string) {
@@ -66,7 +67,7 @@ try {
   const articles = posts.map((post) => parseArticle(post));
   const segmented = combineSegmentations(await collectSegmentations(articles.map(({ search }) => search), search, {
     browsers,
-    cacheDirectory: join(cache, "search"),
+    cacheDirectory: searchCache,
     workDirectory: work,
     refresh: process.argv.slice(2).includes("--refresh-search-cache"),
   }));
@@ -102,6 +103,7 @@ try {
 
   const manifest = await writeSearchData(join(staging, "search"), segmented, display);
   await publish(staging, work);
+  if (search.cache) await cleanSearchCache(searchCache, posts.map(({ id }) => id));
   const kib = (sizes: { size: number }[]) => (sizes.reduce((sum, shard) => sum + shard.size, 0) / 1024).toFixed(1);
   console.log(`Built ${posts.length} articles and ${pages} list pages in ${((performance.now() - start) / 1000).toFixed(2)} s.`);
   console.log(`Search shards (gzip): ${manifest.text.length} text, ${kib(manifest.text)} KiB; ${manifest.code.length} code, ${kib(manifest.code)} KiB.`);
