@@ -1,29 +1,24 @@
-import { createIntlTokenizer } from "./tokenize.ts";
-import { searchFields } from "./types.ts";
-import type { SearchDocument, SegmentedDocument } from "./types.ts";
+import { createDocumentSegmenter } from "./segment-documents.ts";
+import type { SearchDocument } from "./types.ts";
 
-async function segmentDocuments() {
-  const tokenize = createIntlTokenizer();
-  const response = await fetch("./input");
-  if (!response.ok) throw new Error(`Could not load search input (HTTP ${response.status}).`);
-  const documents: SearchDocument[] = await response.json();
-  return documents.map((document) => {
-    const segmented = { id: document.id } as SegmentedDocument;
-    for (const field of searchFields) {
-      const counts = new Map<string, number>();
-      for (const token of tokenize(document[field])) counts.set(token, (counts.get(token) ?? 0) + 1);
-      segmented[field] = [...counts];
-    }
-    return segmented;
+function sendResult(result: object) {
+  return fetch("./result", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
   });
 }
 
-const results = await segmentDocuments().then(
-  (documents) => ({ documents }),
-  (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
-);
-await fetch("./result", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(results),
-});
+try {
+  const segment = createDocumentSegmenter();
+  while (true) {
+    const response = await fetch("./input");
+    if (response.status === 204) break;
+    if (!response.ok) throw new Error(`Could not load search input (HTTP ${response.status}).`);
+    const { batch, documents }: { batch: number; documents: SearchDocument[] } = await response.json();
+    const result = await sendResult({ batch, documents: segment(documents) });
+    if (!result.ok) break;
+  }
+} catch (error) {
+  await sendResult({ error: error instanceof Error ? error.message : String(error) });
+}

@@ -7,16 +7,19 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { findBrowsers, searchBrowserNames, withBrowser } from "./browsers.ts";
-import type { Browser, SearchConfig } from "./browsers.ts";
+import type { Browser, SearchConfig, VisitBrowser } from "./browsers.ts";
 import { isSearchToken } from "./tokenize.ts";
 import { searchFields } from "./types.ts";
 import type { SearchDocument, SegmentedDocument } from "./types.ts";
 
 const cacheVersion = 1;
+const batchTarget = 1024 * 1024;
+// The first standalone segmenter produces the same results as the original single-request page.
+const compatibleSegmenter = "47b77f86254f77e2dc049f608da8c0a4660e1a93a444bc3497ca06f525f089ad";
+const legacySegmenter = "ab22262ca5071e6fe6ab3ce021bfa71b8daa76eaefa476554ac38bb2f31fa4ad";
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const cacheFilename = (id: string) => `${digest(id)}.json`;
 const cacheFilePattern = /^[a-f0-9]{64}\.json$/;
-const bundleEntry = new URL("./segment-page.ts", import.meta.url);
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -51,19 +54,46 @@ function validateDocument(value: unknown, source: SearchDocument): SegmentedDocu
   return value as SegmentedDocument;
 }
 
-function validateBatch(value: unknown, input: SearchDocument[]) {
-  if (record(value) && typeof value.error === "string") throw new Error(`Browser segmentation failed: ${value.error}`);
-  const documents = record(value) ? value.documents : undefined;
-  if (!Array.isArray(documents) || documents.length !== input.length) {
-    throw new Error(`Expected segmentation for ${input.length} article(s).`);
-  }
-  return documents.map((document, index) => validateDocument(document, input[index]));
+interface Batch {
+  number: number;
+  input: SearchDocument[];
+  json: string;
+  bytes: number;
 }
 
-interface Job {
-  input: SearchDocument[];
-  resolve: (documents: SegmentedDocument[]) => void;
-  reject: (error: unknown) => void;
+function* createBatches(input: SearchDocument[]): Generator<Batch, void> {
+  let offset = 0;
+  let next: { json: string; bytes: number } | undefined;
+  for (let number = 1; offset < input.length; number++) {
+    const prefix = `{"batch":${number},"documents":[`;
+    let bytes = prefix.length + 2; // Include the closing bracket and brace.
+    const serialized: string[] = [];
+    const start = offset;
+    while (offset < input.length) {
+      if (!next) {
+        const json = JSON.stringify(input[offset]);
+        next = { json, bytes: Buffer.byteLength(json, "utf8") };
+      }
+      const added = next.bytes + (serialized.length ? 1 : 0);
+      if (serialized.length && bytes + added > batchTarget) break;
+      serialized.push(next.json);
+      bytes += added;
+      offset++;
+      next = undefined;
+    }
+    yield { number, input: input.slice(start, offset), json: prefix + serialized.join(",") + "]}", bytes };
+  }
+}
+
+function validateBatch(value: unknown, batch: Batch) {
+  if (record(value) && typeof value.error === "string") throw new Error(`Browser segmentation failed: ${value.error}`);
+  if (!record(value) || value.batch !== batch.number || Object.keys(value).length !== 2) {
+    throw new Error(`Invalid segmentation response for batch ${batch.number}.`);
+  }
+  if (!Array.isArray(value.documents) || value.documents.length !== batch.input.length) {
+    throw new Error(`Expected segmentation for ${batch.input.length} article(s) in batch ${batch.number}.`);
+  }
+  return value.documents.map((document, index) => validateDocument(document, batch.input[index]));
 }
 
 async function readResult(request: IncomingMessage, limit: number): Promise<unknown> {
@@ -79,7 +109,7 @@ async function readResult(request: IncomingMessage, limit: number): Promise<unkn
 
 async function serveSegmentation(script: string) {
   const prefix = `/${randomUUID()}/`;
-  const jobs = new Map<string, Job>();
+  const jobs = new Map<string, (request: IncomingMessage, response: ServerResponse, resource: string) => void>();
   const send = (response: ServerResponse, type: string, content: string) =>
     response.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }).end(content);
   const server = createServer((request, response) => {
@@ -90,51 +120,117 @@ async function serveSegmentation(script: string) {
     }
     const [name, resource, extra] = path.slice(prefix.length).split("/");
     const job = jobs.get(name);
-    if (!job || extra !== undefined) {
+    if (!job || resource === undefined || extra !== undefined) {
       response.writeHead(404).end();
       return;
     }
-    if (request.method === "GET") {
-      switch (resource) {
-        case "":
-          send(response, "text/html; charset=utf-8",
-            '<!doctype html><meta charset="utf-8"><title>Search indexing</title><script type="module" src="./segment.js"></script>');
-          return;
-        case "segment.js":
-          send(response, "text/javascript; charset=utf-8", script);
-          return;
-        case "input":
-          send(response, "application/json", JSON.stringify(job.input));
-          return;
-      }
+    if (request.method === "GET" && resource === "") {
+      send(response, "text/html; charset=utf-8",
+        '<!doctype html><meta charset="utf-8"><title>Search indexing</title><script type="module" src="./segment.js"></script>');
+    } else if (request.method === "GET" && resource === "segment.js") {
+      send(response, "text/javascript; charset=utf-8", script);
+    } else {
+      job(request, response, resource);
     }
-    if (request.method !== "POST" || resource !== "result" ||
-        request.headers["content-type"] !== "application/json") {
-      response.writeHead(404).end();
-      return;
-    }
-    const inputBytes = Buffer.byteLength(JSON.stringify(job.input));
-    void readResult(request, 4096 + inputBytes * 64).then((data) => {
-      const documents = validateBatch(data, job.input);
-      response.writeHead(204).end();
-      job.resolve(documents);
-    }).catch((error: unknown) => {
-      response.writeHead(400).end();
-      job.reject(error);
-    });
   });
   await once(server.listen(0, "127.0.0.1"), "listening");
   const address = server.address();
   if (typeof address !== "object" || !address) throw new Error("Could not open the search segmentation server.");
   return {
-    async run(name: string, input: SearchDocument[], visit: (url: string, result: Promise<SegmentedDocument[]>) => Promise<SegmentedDocument[]>) {
-      const result = new Promise<SegmentedDocument[]>((resolve, reject) => {
-        jobs.set(name, { input, resolve, reject });
+    async run(
+      name: string, input: SearchDocument[], visit: VisitBrowser, timeout: number,
+      save: (documents: SegmentedDocument[]) => Promise<void>,
+    ) {
+      const batches = createBatches(input);
+      let resolve!: (count: number) => void;
+      let reject!: (error: unknown) => void;
+      const result = new Promise<number>((onResult, onError) => {
+        resolve = onResult;
+        reject = onError;
       });
+      let phase: "input" | "result" | "saving" | "finished" = "input";
+      let batch: Batch;
+      let count = 0;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      let pending: Promise<void> | undefined;
+      let incoming: IncomingMessage | undefined;
+
+      function fail(error: unknown) {
+        phase = "finished";
+        clearTimeout(deadline);
+        reject(error);
+      }
+
+      function armDeadline() {
+        clearTimeout(deadline);
+        deadline = setTimeout(() => fail(new Error(`Timed out after ${timeout} ms.`)), timeout);
+      }
+
+      jobs.set(name, (request, response, resource) => {
+        if (request.method === "GET" && resource === "input") {
+          if (phase !== "input") {
+            response.writeHead(409).end();
+            fail(new Error("Unexpected search batch request before the previous batch completed."));
+            return;
+          }
+          const next = batches.next();
+          if (next.done) {
+            phase = "finished";
+            clearTimeout(deadline);
+            response.writeHead(204, { "Cache-Control": "no-store" }).end();
+            resolve(count);
+            return;
+          }
+          batch = next.value;
+          phase = "result";
+          armDeadline();
+          send(response, "application/json", batch.json);
+          return;
+        }
+
+        if (request.method !== "POST" || resource !== "result" ||
+            request.headers["content-type"] !== "application/json") {
+          response.writeHead(404).end();
+          return;
+        }
+        // An initialization failure can be reported before the first input request.
+        if (phase !== "result" && !(phase === "input" && count === 0)) {
+          response.writeHead(409).end();
+          fail(new Error("Unexpected search batch result."));
+          return;
+        }
+        const current = phase === "result" ? batch : undefined;
+        phase = "saving";
+        incoming = request;
+        pending = readResult(request, 4096 + (current?.bytes ?? 0) * 64).then(async (data) => {
+          if (phase === "finished") return;
+          if (!current) {
+            if (record(data) && typeof data.error === "string") throw new Error(`Browser segmentation failed: ${data.error}`);
+            throw new Error("Unexpected search batch result before input was requested.");
+          }
+          const documents = validateBatch(data, current);
+          clearTimeout(deadline);
+          await save(documents);
+          if (phase !== "saving") return;
+          count++;
+          phase = "input";
+          armDeadline();
+          response.writeHead(204).end();
+        }).catch((error: unknown) => {
+          response.writeHead(400).end();
+          fail(error);
+        });
+      });
+
+      armDeadline();
       try {
-        return await visit(`http://127.0.0.1:${address.port}${prefix}${name}/`, result);
+        return await visit(`http://127.0.0.1:${address.port}${prefix}${name}/`, result, null);
       } finally {
+        phase = "finished";
         jobs.delete(name);
+        clearTimeout(deadline);
+        if (incoming && !incoming.complete) incoming.destroy();
+        await pending;
       }
     },
     async close() {
@@ -219,11 +315,18 @@ export async function collectSegmentations(
       throw new Error("Search timeout must be a positive number of milliseconds up to 2147483647.");
     }
     const browsers = options.browsers ?? await findBrowsers(config);
-    const script = (await build({
-      entryPoints: [fileURLToPath(bundleEntry)], bundle: true, write: false,
+    const bundle = async (entry: string) => (await build({
+      entryPoints: [fileURLToPath(new URL(entry, import.meta.url))], bundle: true, write: false,
       platform: "browser", format: "esm", target: ["chrome120", "firefox121", "safari17"], minify: true,
     })).outputFiles[0].text;
-    const tokenizer = digest(script);
+    const [script, segmenter] = await Promise.all([
+      bundle("./segment-page.ts"),
+      config.cache ? bundle("./segment-documents.ts").then(digest) : undefined,
+    ]);
+    const tokenizer = segmenter === compatibleSegmenter ? legacySegmenter : segmenter;
+    if (new Set(documents.map(({ id }) => id)).size !== documents.length) {
+      throw new Error("Search articles must have unique IDs.");
+    }
     const inputs = documents.map((source) => ({
       source, filename: cacheFilename(source.id), hash: digest(JSON.stringify(source)),
     }));
@@ -252,14 +355,18 @@ export async function collectSegmentations(
           if (missing.length) {
             abort.signal.throwIfAborted();
             const endpoint = await (server ??= serveSegmentation(script));
-            const segmented = await endpoint.run(browser.name, missing.map(({ source }) => source), visit);
-            if (config.cache) await mkdir(directory, { recursive: true });
-            for (const [index, entry] of missing.entries()) {
-              abort.signal.throwIfAborted();
-              const document = segmented[index];
-              if (config.cache) await writeCache(entry.path, entry.key, document);
-              entry.cached = document;
-            }
+            let saved = 0;
+            const count = await endpoint.run(browser.name, missing.map(({ source }) => source), visit, config.timeout,
+              async (segmented) => {
+                if (config.cache && saved === 0) await mkdir(directory, { recursive: true });
+                for (const document of segmented) {
+                  abort.signal.throwIfAborted();
+                  const entry = missing[saved++];
+                  if (config.cache) await writeCache(entry.path, entry.key, document);
+                  entry.cached = document;
+                }
+              });
+            console.log(`Search segmentation ${browser.name}: processed ${count} batch(es).`);
           }
           return entries.map(({ cached }) => cached!);
         });

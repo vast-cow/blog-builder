@@ -126,15 +126,17 @@ function start(command: string, args: string[], env: NodeJS.ProcessEnv, displayP
 
 type RunningProcess = ReturnType<typeof start>;
 
-async function withDeadline<T>(signal: AbortSignal, duration: number, task: Promise<T>): Promise<T> {
+export type VisitBrowser = <T>(url: string, result: Promise<T>, deadline?: number | null) => Promise<T>;
+
+async function withDeadline<T>(signal: AbortSignal, duration: number | null, task: Promise<T>): Promise<T> {
   signal.throwIfAborted();
-  const timeout = AbortSignal.timeout(duration);
-  const stop = AbortSignal.any([signal, timeout]);
+  const timeout = duration === null ? undefined : AbortSignal.timeout(duration);
+  const stop = timeout ? AbortSignal.any([signal, timeout]) : signal;
   let listener: ReturnType<typeof addAbortListener> | undefined;
   try {
     return await Promise.race([task, new Promise<never>((_, reject) => {
       listener = addAbortListener(stop, () =>
-        reject(timeout.aborted ? new Error(`Timed out after ${duration} ms.`) : signal.reason));
+        reject(timeout?.aborted ? new Error(`Timed out after ${duration} ms.`) : signal.reason));
     })]);
   } finally {
     listener?.[Symbol.dispose]();
@@ -149,7 +151,7 @@ async function whileRunning<T>(running: RunningProcess, description: string, wor
 
 export async function withBrowser<T>(
   browser: Browser, profile: string, timeout: number, signal: AbortSignal,
-  task: (session: { version: string; visit: <R>(url: string, result: Promise<R>) => Promise<R> }) => Promise<T>,
+  task: (session: { version: string; visit: VisitBrowser }) => Promise<T>,
 ): Promise<T> {
   const { name, executable: path } = browser;
   const env = {
@@ -191,7 +193,7 @@ export async function withBrowser<T>(
 
     return await task({
       version,
-      async visit(url, result) {
+      async visit(url, result, deadline = timeout) {
         signal.throwIfAborted();
         let args: string[];
         switch (name) {
@@ -211,7 +213,7 @@ export async function withBrowser<T>(
         const running = start(path, args, env);
         try {
           const visit = whileRunning(running, name, result);
-          return await withDeadline(signal, timeout, display ? whileRunning(display, "Xvfb", visit) : visit);
+          return await withDeadline(signal, deadline, display ? whileRunning(display, "Xvfb", visit) : visit);
         } finally {
           await running.stop();
         }

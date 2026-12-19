@@ -6,6 +6,10 @@ import { test } from "node:test";
 import { search } from "../site.config.ts";
 import { findBrowsers } from "../src/search/browsers.ts";
 import type { SearchConfig } from "../src/search/browsers.ts";
+import { createUnsplitIndex, splitIndex } from "../src/search/build.ts";
+import { searchIndexes } from "../src/search/engine.ts";
+import { collectSegmentations } from "../src/search/segmentation.ts";
+import type { SearchDocument } from "../src/search/types.ts";
 import { createBuildFixture } from "./build-fixture.ts";
 
 const disabled = { chrome: false, chromium: false, firefox: false, webkitgtk: false };
@@ -22,14 +26,28 @@ function writeBrowser(path: string, script: string) {
   `, { mode: 0o755 });
 }
 
-const respond = `
+const browserRequests = `
   const url = process.argv.at(-1);
-  const input = await fetch(new URL("input", url)).then((response) => response.json());
-  const documents = input.map(({ id }) => ({ id, title: [["browser", 1]], description: [], headings: [], body: [], code: [] }));
-  await fetch(new URL("result", url), {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ documents })
+  const next = () => fetch(new URL("input", url));
+  const post = (data) => fetch(new URL("result", url), {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data)
   });
+  const documentsFor = (input) => input.map(({ id }) => ({
+    id, title: [["browser", 1]], description: [], headings: [], body: [], code: []
+  }));
 `;
+const respond = browserRequests + `
+  while (true) {
+    const response = await next();
+    if (response.status === 204) break;
+    const { batch, documents } = await response.json();
+    if (!(await post({ batch, documents: documentsFor(documents) })).ok) break;
+  }
+`;
+function searchArticle(id: string, body: string): SearchDocument {
+  return { id, title: "Browser Search", description: "", headings: "", body, code: "" };
+}
+
 const cacheName = (id: string) => createHash("sha256").update(id).digest("hex") + ".json";
 
 test("browser configuration failures and invalid responses preserve published output", { timeout: 60_000 }, async (t) => {
@@ -52,24 +70,38 @@ test("browser configuration failures and invalid responses preserve published ou
     { browsers: { ...disabled, chrome: join(directory, "missing") }, error: /missing or cannot be executed/ },
     { browsers: { ...disabled, chrome: wrapper }, script: "process.exit(42);", error: /exit code 42/ },
     { browsers: { ...disabled, chrome: wrapper }, script: "setInterval(() => {}, 1000);", error: /timed out after 1000 ms/i },
-    { browsers: { ...disabled, chrome: wrapper }, script: `
-      await fetch(new URL("result", process.argv.at(-1)), {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: '{"documents":[]}'
-      });
+    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+      const { batch } = await (await next()).json();
+      await post({ batch, documents: [] });
     `, error: /expected segmentation for 2 article/i },
-    { browsers: { ...disabled, chrome: wrapper }, script: `
-      const url = process.argv.at(-1);
-      const input = await fetch(new URL("input", url)).then((response) => response.json());
-      const documents = input.map(({ id }) => ({ id, title: [["browser", 500]], description: [], headings: [], body: [], code: [] }));
-      await fetch(new URL("result", url), {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ documents })
-      });
+    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+      const { batch, documents } = await (await next()).json();
+      await post({ batch, documents: documentsFor(documents).map((document) => ({ ...document, title: [["browser", 500]] })) });
     `, error: /token counts exceed the input length/i },
+    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+      const { batch, documents } = await (await next()).json();
+      await post({ batch, documents: documentsFor(documents).reverse() });
+    `, error: /invalid segmentation document for first/i },
+    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+      const { batch, documents } = await (await next()).json();
+      const [first] = documentsFor(documents);
+      await post({ batch, documents: [first, first] });
+    `, error: /invalid segmentation document for second/i },
+    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+      const { batch, documents } = await (await next()).json();
+      await post({ batch: batch + 1, documents: documentsFor(documents) });
+    `, error: /invalid segmentation response for batch 1/i },
+    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+      const { batch, documents } = await (await next()).json();
+      const result = { batch, documents: documentsFor(documents) };
+      await post(result);
+      await post(result);
+    `, error: /unexpected search batch result/i },
   ];
   for (const { browsers, path, script, error } of attempts) {
     if (script) await writeBrowser(wrapper, script);
     const timesOut = script?.startsWith("setInterval");
-    await configure({ ...config, browsers, timeout: timesOut ? 1000 : 5000 });
+    await configure({ ...config, browsers, cache: false, timeout: timesOut ? 1000 : 5000 });
     const result = build([], path);
     assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr);
     assert.match(result.stderr, error);
@@ -251,4 +283,92 @@ test("disabling the search cache bypasses reads, writes and cleanup even during 
   await fixture.configure(browserConfig);
   build(1, 0, [], true);
   assert.deepEqual(await snapshot(), before.filter(({ file }) => file === cacheName("keep")));
+});
+
+test("batch transfers count UTF-8 JSON bytes and isolate oversized articles", { timeout: 30_000 }, async (t) => {
+  const { directory, cache, work } = await createBuildFixture(t);
+  const wrapper = join(directory, "browser");
+  const log = join(directory, "batches.jsonl");
+  const target = 1024 * 1024;
+  const first = searchArticle("first", '日本語 "\\');
+  const second = searchArticle("second", "small");
+  const slack = target - Buffer.byteLength(JSON.stringify({ batch: 1, documents: [first, second] }));
+  first.body += "日".repeat(Math.floor(slack / 3)) + " ".repeat(slack % 3);
+  const documents = [first, second, searchArticle("third", "日".repeat(175_000)),
+    searchArticle("fourth", "本".repeat(175_000)), searchArticle("oversized", "語".repeat(350_000)),
+    searchArticle("last", "finish")];
+  const browserConfig = { ...config, browsers: { ...disabled, chrome: wrapper }, cache: false };
+  const options = { cacheDirectory: join(cache, "search"), workDirectory: work };
+  const observe = (haltAt: number) => browserRequests + `
+    const haltAt = ${haltAt};
+    const { appendFile } = await import("node:fs/promises");
+    while (true) {
+      const response = await next();
+      if (response.status === 204) break;
+      const json = await response.text();
+      const { batch, documents } = JSON.parse(json);
+      await appendFile(${JSON.stringify(log)}, JSON.stringify({
+        pid: process.pid, batch, ids: documents.map(({ id }) => id), bytes: Buffer.byteLength(json)
+      }) + "\\n");
+      if (batch === haltAt) await new Promise(() => setInterval(() => {}, 500));
+      if (!(await post({ batch, documents: documentsFor(documents) })).ok) break;
+    }
+  `;
+  await writeBrowser(wrapper, observe(0));
+  const [segmented] = await collectSegmentations(documents, browserConfig, options);
+  assert.deepEqual(segmented.map(({ id }) => id), documents.map(({ id }) => id));
+  const batches: { pid: number; batch: number; ids: string[]; bytes: number }[] =
+    (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(new Set(batches.map(({ pid }) => pid)).size, 1);
+  assert.deepEqual(batches.map(({ batch }) => batch), [1, 2, 3, 4, 5]);
+  assert.deepEqual(batches.map(({ ids }) => ids), [["first", "second"], ["third"], ["fourth"], ["oversized"], ["last"]]);
+  assert.equal(batches[0].bytes, target);
+  assert.ok(batches[1].bytes + batches[2].bytes > target);
+  assert.ok(batches[3].bytes > target);
+  assert.ok(batches.filter(({ batch }) => batch !== 4).every(({ bytes }) => bytes <= target));
+
+  await writeBrowser(wrapper, observe(2));
+  await assert.rejects(
+    collectSegmentations(documents, { ...browserConfig, cache: true, timeout: 1_000 }, options),
+    /timed out after 1000 ms/i,
+  );
+  const cached = await readdir(join(options.cacheDirectory, "chrome"));
+  assert.deepEqual(cached.sort(), ["first", "second"].map(cacheName).sort());
+});
+
+test("batched browser segmentation preserves index serialization and search results", { timeout: 60_000 }, async (t) => {
+  const [browser] = await findBrowsers(search);
+  const { cache, work } = await createBuildFixture(t);
+  const browserConfig = { ...config, browsers: { ...disabled, [browser.name]: browser.executable }, cache: false };
+  const options = { cacheDirectory: cache, workDirectory: work };
+  const compact = [
+    { ...searchArticle("alpha", "日本語 DNS"), code: "wsl --import alpha" },
+    { ...searchArticle("beta", "C++ Linux"), code: "systemd-resolved" },
+    searchArticle("gamma", "DNS Linux DNS"),
+  ];
+  const expanded = compact.map((document) => ({
+    ...document, body: document.body + "\u3000".repeat(200_000),
+  }));
+  // The added whitespace crosses a batch boundary and cannot produce search tokens.
+  const [single] = await collectSegmentations(compact, browserConfig, options);
+  const [batched] = await collectSegmentations(expanded, browserConfig, options);
+  assert.deepEqual(batched, single);
+
+  const index = (entries: typeof single) => ({
+    text: createUnsplitIndex(entries, "text"),
+    code: createUnsplitIndex(entries, "code"),
+  });
+  const singleIndex = index(single);
+  const batchedIndex = index(batched);
+  for (const kind of ["text", "code"] as const) {
+    assert.deepEqual(batchedIndex[kind].toJSON(), singleIndex[kind].toJSON());
+    assert.deepEqual(splitIndex(batched, kind), splitIndex(single, kind));
+  }
+  for (const [terms, includeCode] of [[["dns"], false], [["linux"], false], [["import"], true]] as const) {
+    const getHits = ({ text, code }: typeof singleIndex) =>
+      searchIndexes([...terms], includeCode, async () => includeCode ? [text, code] : [text]);
+    const expected = await getHits(singleIndex);
+    assert.ok(expected.length > 0);
+    assert.deepEqual(await getHits(batchedIndex), expected);
+  }
 });
