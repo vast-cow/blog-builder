@@ -1,6 +1,4 @@
 export const english = {
-  allLanguages: "All languages",
-  articleLanguage: "Article language",
   caution: "Caution",
   close: "Close",
   contents: "On this page",
@@ -8,7 +6,9 @@ export const english = {
   copyCode: "Copy code",
   copyFailed: "Could not copy",
   diagramSource: "Diagram source",
-  emptyList: "No articles in this language.",
+  emptyList: "No articles yet.",
+  footnoteBack: "Back to reference {reference}",
+  footnotes: "Footnotes",
   fullTextFirst: "Full-text first",
   important: "Important",
   includeCode: "Include code blocks",
@@ -47,8 +47,6 @@ export const english = {
 export type Label = keyof typeof english;
 
 export const japanese: Record<Label, string> = {
-  allLanguages: "すべての言語",
-  articleLanguage: "記事の言語",
   caution: "注意",
   close: "閉じる",
   contents: "目次",
@@ -56,7 +54,9 @@ export const japanese: Record<Label, string> = {
   copyCode: "コードをコピー",
   copyFailed: "コピーできませんでした",
   diagramSource: "図のソース",
-  emptyList: "この言語の記事はありません。",
+  emptyList: "記事はまだありません。",
+  footnoteBack: "脚注 {reference} の参照元に戻る",
+  footnotes: "脚注",
   fullTextFirst: "全文検索を優先",
   important: "重要",
   includeCode: "コードブロックを含める",

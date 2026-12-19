@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
-import { articleFilename, articleUrl, assertUniqueOutputs, loadPosts, parsePost } from "../src/build/posts.ts";
+import { siteBase } from "../site.config.ts";
+import { articleFilename, articleUrl, assertUniqueOutputs, listFilename, loadPosts, pageSize, parsePost } from "../src/build/posts.ts";
 import type { Post } from "../src/build/posts.ts";
 import { parseArticle, renderArticle, walk } from "../src/markdown/markdown.ts";
 import { createRenderers } from "../src/markdown/renderers.ts";
@@ -14,16 +15,17 @@ import { createUnsplitIndex, splitIndex } from "../src/search/build.ts";
 import { restoreIndex, searchIndexes, searchShards } from "../src/search/engine.ts";
 import { createIntlTokenizer } from "../src/search/tokenize.ts";
 import { createIcuTokenizer } from "../src/search/tokenize-icu.ts";
-import type { SearchDocument, SearchManifest } from "../src/search/types.ts";
+import type { DisplayDocument, SearchDocument, SearchManifest } from "../src/search/types.ts";
+import { articlePage, publicPath } from "../src/templates/pages.ts";
 
 const tokenize = createIntlTokenizer();
 const tokenizeIcu = createIcuTokenizer();
 
 function searchDocument(id: string, fields: Partial<SearchDocument>): SearchDocument {
-  return { id, title: "", headings: "", description: "", body: "", code: "", language: "en", ...fields };
+  return { id, title: "", headings: "", description: "", body: "", code: "", ...fields };
 }
 
-function sample(body = "", filename = "sample-en.md", date = "2026-04-13T12:15:00", extra = ""): Post {
+function sample(body = "", filename = "sample.md", date = "2026-04-13T12:15:00", extra = ""): Post {
   return parsePost(filename, [
     "---", 'title: "Using `date`"', "description: A description", "pubDatetime: " + date,
     ...(extra ? [extra] : []), "---", body,
@@ -38,8 +40,11 @@ test("front matter is validated and filenames are kept verbatim", () => {
   assert.equal(articleFilename(post.id), "A #+` 日本語-en.html");
   assert.equal(decodeURIComponent(articleUrl(post.id)), "/A #+` 日本語-en.html");
   assert.match(articleUrl(post.id), /%20%23%2B%60/);
-  assert.throws(() => sample("", "sample.md"), /-ja.md or -en.md/);
-  assert.throws(() => sample("", "sample-en.md", "2026-02-31T12:00:00Z"), /Invalid pubDatetime/);
+  for (const filename of ["20261219-example-ja.md", "20261219-example-en.md", "20261219-example.md", "Any-article-name.md"]) {
+    assert.equal(sample("", filename).filename, filename);
+    assert.equal(articleFilename(sample("", filename).id), filename.replace(/\.md$/, ".html"));
+  }
+  assert.throws(() => sample("", "sample.md", "2026-02-31T12:00:00Z"), /Invalid pubDatetime/);
   assert.throws(() => assertUniqueOutputs([post, post]), /Output collision/);
   assert.throws(() => assertUniqueOutputs([{ ...post, id: "index" }]), /Output collision/);
 });
@@ -55,6 +60,10 @@ test("Markdown recognizes math, headings, GFM, notes and alerts in their proper 
 :::note warn
 A [link](https://example.com/).
 :::
+
+First reference[^note] and another[^note].
+
+[^note]: Footnote text.
 
 | Formula | Note |
 | --- | --- |
@@ -99,6 +108,14 @@ $$z^2$$
     assert.match(html, /class="shiki/);
     assert.match(html, /日本語/);
     assert.match(html, /<tspan/);
+    assert.match(html, /<h2[^>]*data-i18n="footnotes"[^>]*>Footnotes<\/h2>/);
+    for (const reference of ["1", "1-2"]) {
+      assert.ok(html.includes(`aria-label="Back to reference ${reference}"`));
+      assert.ok(html.includes(`data-i18n-aria="footnoteBack" data-i18n-reference="${reference}"`));
+    }
+    const page = articlePage(siteBase(), article, html);
+    const main = page.slice(page.indexOf("<main"), page.indexOf("</main>"));
+    assert.doesNotMatch(main, /\b(?:href)?lang=|language-tag|class="translation"/);
     const diagramIds = Array.from(html.matchAll(/\sid="(mermaid-diagram-[^"]+)"/g), (match) => match[1]);
     assert.ok(diagramIds.length >= 2);
     assert.equal(new Set(diagramIds).size, diagramIds.length);
@@ -123,7 +140,7 @@ test("both segmenters handle mixed text and preserve technical terms", () => {
 test("both index layouts retain the maximum token count across the two segmenters per field", () => {
   const title = "すもももももももものうち も DNS ＤＮＳ";
   assert.notDeepEqual(tokenize(title), tokenizeIcu(title));
-  const documents = [searchDocument("a", { title, body: "DNS", language: "ja" })];
+  const documents = [searchDocument("a", { title, body: "DNS" })];
   const unsplit = createUnsplitIndex(documents, "text").toJSON();
   const split = splitIndex(documents, "text", 200).map(({ json }) => restoreIndex("text", json).toJSON());
   assert.ok(split.length > 1);
@@ -175,7 +192,9 @@ test("split search preserves ranking, cross-index AND, and code opt-in", async (
 
 test("the corpus builds with stable sources, native SVG and equivalent search shards", { timeout: 120_000 }, async () => {
   const posts = await loadPosts("posts");
-  assert.equal(posts.length, 349);
+  const base = siteBase();
+  const pages = Math.ceil(posts.length / pageSize);
+  const urls = posts.map(({ id }) => publicPath(base, articleUrl(id)));
   const hash = async (filename: string) =>
     createHash("sha256").update(await readFile(join("posts", filename))).digest("hex");
   const before = await Promise.all(posts.map((post) => hash(post.filename)));
@@ -184,10 +203,18 @@ test("the corpus builds with stable sources, native SVG and equivalent search sh
   assert.match(result.stderr, /:183: mismatched closing code fence/);
   assert.doesNotMatch(result.stderr, /mathjax|could not render|parse error/i);
   const files = await readdir("dist");
-  assert.equal(files.filter((file) => /-(en|ja)\.html$/.test(file)).length, 349);
-  assert.equal(files.filter((file) => /^page-\d+\.html$/.test(file)).length, 17);
+  assert.deepEqual(files.filter((file) => file.endsWith(".html")).sort(),
+    ["404.html", ...posts.map(({ id }) => articleFilename(id)),
+      ...Array.from({ length: pages }, (_, index) => listFilename(index + 1))].sort());
   assert.ok(!files.includes("ja") && !files.includes("en"));
   assert.deepEqual(await Promise.all(posts.map((post) => hash(post.filename))), before);
+  const listedUrls = [];
+  for (let page = 1; page <= pages; page++) {
+    const html = await readFile(join("dist", listFilename(page)), "utf8");
+    assert.doesNotMatch(html, /article-filter|data-list-template|search-language|language-tag|\?lang=/);
+    listedUrls.push(...Array.from(html.matchAll(/<h2><a href="([^"]+)">/g), (match) => match[1]));
+  }
+  assert.deepEqual(listedUrls, urls);
   for (const post of posts.filter((entry) => entry.id.includes("coarse-graining"))) {
     const html = await readFile(join("dist", articleFilename(post.id)), "utf8");
     assert.equal((html.match(/class="math math-display"/g) ?? []).length, 63, post.filename);
@@ -200,9 +227,12 @@ test("the corpus builds with stable sources, native SVG and equivalent search sh
   const feed = await readFile("dist/feed.xml", "utf8");
   assert.equal((feed.match(/<item>/g) ?? []).length, 20);
   const sitemap = await readFile("dist/sitemap.xml", "utf8");
-  assert.equal((sitemap.match(/<loc>/g) ?? []).length, 367);
+  assert.equal((sitemap.match(/<loc>/g) ?? []).length, posts.length + pages);
 
   const manifest: SearchManifest = JSON.parse(await readFile("dist/search/manifest.json", "utf8"));
+  const display: DisplayDocument[] = JSON.parse(await readFile(join("dist/search", manifest.documents), "utf8"));
+  assert.deepEqual(display.map(({ id, url }) => ({ id, url })), posts.map(({ id }, index) => ({ id, url: urls[index] })));
+  assert.ok(display.every((document) => !("language" in document)));
   const searchDocs = posts.map((post) => parseArticle(post, () => {}).search);
   const unsplit = { text: createUnsplitIndex(searchDocs, "text"), code: createUnsplitIndex(searchDocs, "code") };
   const shards = new Map();

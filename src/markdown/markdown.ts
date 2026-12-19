@@ -7,6 +7,7 @@ import remarkGfm from "remark-gfm";
 import remarkRehype from "remark-rehype";
 import rehypeStringify from "rehype-stringify";
 import type { Post } from "../build/posts.ts";
+import { english } from "../client/labels.ts";
 import type { SearchDocument } from "../search/types.ts";
 import { escapeHtml } from "../templates/html.ts";
 import type { Renderers } from "./renderers.ts";
@@ -112,13 +113,13 @@ export function parseArticle(post: Post, warn = console.warn): ParsedArticle {
     title: title.text,
     titleHtml: title.html,
     search: {
-      id: post.id, language: post.language, title: title.text, description: post.description,
+      id: post.id, title: title.text, description: post.description,
       headings: headingSearch.join("\n"), body: plainText(tree), code: code.join("\n"),
     },
   };
 }
 
-function accessibleTables(tree: HtmlRoot) {
+function prepareHtml(tree: HtmlRoot) {
   function process(parent: HtmlRoot | Element) {
     for (let index = 0; index < parent.children.length; index++) {
       const node = parent.children[index];
@@ -127,6 +128,12 @@ function accessibleTables(tree: HtmlRoot) {
       if (attribute) {
         const value = node.properties[attribute];
         if (typeof value === "string" && !safeUrl(value)) delete node.properties[attribute];
+      }
+      if (Object.hasOwn(node.properties, "dataFootnoteBackref") && typeof node.properties.ariaLabel === "string") {
+        const reference = node.properties.ariaLabel;
+        node.properties.ariaLabel = english.footnoteBack.replace("{reference}", reference);
+        node.properties["data-i18n-aria"] = "footnoteBack";
+        node.properties["data-i18n-reference"] = reference;
       }
       process(node);
       if (node.tagName === "table") {
@@ -180,10 +187,10 @@ export async function renderArticle(article: ParsedArticle, renderers: Renderers
   });
   const processor = unified()
     .use(remarkRehype, {
-      ...post.language === "ja" && {
-        footnoteLabel: "脚注",
-        footnoteBackLabel: (index: number) => `脚注 ${index + 1} の参照元に戻る`,
-      },
+      footnoteLabel: english.footnotes,
+      footnoteLabelProperties: { className: ["sr-only"], "data-i18n": "footnotes" },
+      // Pass the reference number to prepareHtml for the default label and client translation.
+      footnoteBackLabel: (index, reference) => String(index + 1) + (reference > 1 ? `-${reference}` : ""),
       handlers: {
         code: generated,
         blogMath: generated,
@@ -199,7 +206,7 @@ export async function renderArticle(article: ParsedArticle, renderers: Renderers
         }),
       },
     })
-    .use(() => accessibleTables)
+    .use(() => prepareHtml)
     .use(rehypeStringify, { allowDangerousHtml: true });
   return processor.stringify(await processor.run(tree));
 }

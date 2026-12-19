@@ -85,11 +85,10 @@ try {
   await mkdir(staging);
   const articles = posts.map((post) => parseArticle(post));
   const display: DisplayDocument[] = articles.map(({ post, title }) => ({
-    id: post.id, title, description: post.description, language: post.language,
+    id: post.id, title, description: post.description,
     published: post.published.toISOString(), url: publicPath(base, articleUrl(post.id)),
   }));
   const pages = Math.max(1, Math.ceil(posts.length / pageSize));
-  const byId = new Map(articles.map((article) => [article.post.id, article]));
   const save = (filename: string, contents: string) => writeFile(join(staging, filename), contents);
   const versions = Object.fromEntries(await Promise.all(["mathjax", "mermaid"].map(async (name) => {
     const data = JSON.parse(await readFile(resolve(root, "node_modules", name, "package.json"), "utf8"));
@@ -100,9 +99,8 @@ try {
   try {
     for (const [index, article] of articles.entries()) {
       const { post } = article;
-      const counterpart = post.id.slice(0, -2) + (post.language === "ja" ? "en" : "ja");
       const body = await renderArticle(article, renderers);
-      const html = articlePage(base, article, body, articles[index - 1], articles[index + 1], byId.get(counterpart));
+      const html = articlePage(base, article, body, articles[index - 1], articles[index + 1]);
       await save(articleFilename(post.id), html);
     }
   } finally {

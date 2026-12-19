@@ -1,5 +1,3 @@
-import type { Language } from "../build/posts.ts";
-
 export interface SearchDocument {
   id: string;
   title: string;
@@ -7,7 +5,6 @@ export interface SearchDocument {
   headings: string;
   body: string;
   code: string;
-  language: Language;
 }
 
 export interface DisplayDocument {
@@ -15,7 +12,6 @@ export interface DisplayDocument {
   title: string;
   description: string;
   published: string;
-  language: Language;
   url: string;
 }
 

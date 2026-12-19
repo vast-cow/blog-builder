@@ -20,7 +20,6 @@ function readOrder(): SearchOrder {
 export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label) => string) {
   const query = dialog.querySelector<HTMLInputElement>("#search-query")!;
   const code = dialog.querySelector<HTMLInputElement>("#search-code")!;
-  const language = dialog.querySelector<HTMLSelectElement>("#search-language")!;
   const order = dialog.querySelector<HTMLSelectElement>("#search-order")!;
   const list = dialog.querySelector<HTMLOListElement>("#search-results")!;
   const status = dialog.querySelector<HTMLElement>("#search-status")!;
@@ -40,7 +39,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   let statusLabel: Label | undefined;
   let failed = false;
   let selectedOrder = readOrder();
-  let results: { visible: DisplayDocument[]; titles: DisplayDocument[]; hits: SearchHit[] } | undefined;
+  let results: { titles: DisplayDocument[]; hits: SearchHit[] } | undefined;
   order.value = selectedOrder;
 
   function setStatus(label?: Label) {
@@ -52,7 +51,6 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   function display(results: DisplayDocument[]) {
     list.replaceChildren(...results.map((post) => {
       const item = document.createElement("li");
-      item.lang = post.language;
       const link = document.createElement("a");
       link.href = post.url;
       link.textContent = post.title;
@@ -65,7 +63,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
 
   function displayOrderedResults() {
     if (!results) return;
-    const ordered = orderSearchResults(results.visible, results.titles, results.hits, selectedOrder);
+    const ordered = orderSearchResults(documents, results.titles, results.hits, selectedOrder);
     display(ordered);
     return ordered.length;
   }
@@ -122,24 +120,19 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     return activeWorker;
   }
 
-  function visibleDocuments() {
-    return language.value === "all" ? documents : documents.filter((post) => post.language === language.value);
-  }
-
   function handleInput() {
     clearTimeout(timer);
     const id = ++requestId;
     if (!dialog.open || composing || !manifest) return;
     const raw = query.value.trim();
-    const visible = visibleDocuments();
     if (!raw) {
       results = undefined;
-      display(visible.slice(0, 20));
+      display(documents.slice(0, 20));
       setStatus();
       return;
     }
-    const titles = findTitleMatches(visible, raw);
-    results = { visible, titles, hits: [] };
+    const titles = findTitleMatches(documents, raw);
+    results = { titles, hits: [] };
     display(titles);
     setStatus(titles.length ? "titleMatches" : "searching");
     timer = setTimeout(() => {
@@ -176,7 +169,6 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   });
   query.addEventListener("input", handleInput);
   code.addEventListener("change", handleInput);
-  language.addEventListener("change", handleInput);
   order.addEventListener("change", () => {
     selectedOrder = order.value as SearchOrder;
     try {

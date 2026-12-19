@@ -2,8 +2,6 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parseDocument } from "yaml";
 
-export type Language = "ja" | "en";
-
 export interface PostFrontMatter {
   title: string;
   description: string;
@@ -14,7 +12,6 @@ export interface PostFrontMatter {
 export interface Post extends PostFrontMatter {
   id: string;
   filename: string;
-  language: Language;
   published: Date;
   updated?: Date;
   body: string;
@@ -51,8 +48,6 @@ function dateField(value: string, name: string): Date {
 
 export function parsePost(filename: string, source: string): Post {
   try {
-    const language = /-(ja|en)\.md$/.exec(filename)?.[1] as Language | undefined;
-    if (!language) throw new Error("Expected a -ja.md or -en.md filename");
     const match = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(source);
     if (!match || match.index !== 0) throw new Error("Missing YAML front matter");
     const document = parseDocument(match[1]);
@@ -70,7 +65,7 @@ export function parsePost(filename: string, source: string): Post {
     const pubDatetime = required("pubDatetime");
     const updatedDate = data.updatedDate === undefined ? undefined : required("updatedDate");
     return {
-      id: filename.slice(0, -3), filename, language, title, description, pubDatetime, updatedDate,
+      id: filename.slice(0, -3), filename, title, description, pubDatetime, updatedDate,
       published: dateField(pubDatetime, "pubDatetime"),
       updated: updatedDate ? dateField(updatedDate, "updatedDate") : undefined,
       body: source.slice(match[0].length),

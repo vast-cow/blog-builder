@@ -1,6 +1,6 @@
 # Static Blog Builder
 
-Builds a bilingual static blog from the Markdown articles in `posts/` with Node.js 22.18 or later on the Node.js 22 release line.
+Builds a static blog from the Markdown articles in `posts/` with Node.js 22.18 or later on the Node.js 22 release line. Articles can use any language and do not need a filename suffix other than `.md`.
 
 ```sh
 npm ci

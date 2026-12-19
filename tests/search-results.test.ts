@@ -4,7 +4,7 @@ import { findTitleMatches, orderSearchResults } from "../src/client/search-resul
 import type { DisplayDocument } from "../src/search/types.ts";
 
 function article(id: string, title = id): DisplayDocument {
-  return { id, title, description: "", language: "en", published: "", url: "" };
+  return { id, title, description: "", published: "", url: "" };
 }
 
 test("title matching requires every normalized substring and retains punctuation", () => {
@@ -29,7 +29,7 @@ test("the three search orders merge results without duplicates and preserve arti
     { id: "both", score: 15 },
     { id: "strong-title", score: 20 },
     { id: "top", score: 25 },
-    { id: "excluded-by-filter", score: 50 },
+    { id: "missing-document", score: 50 },
   ];
   assert.deepEqual(orderSearchResults(documents, titles, hits, "full-text-first").map(({ id }) => id),
     ["top", "strong-title", "both", "tie", "title-only", "another-title"]);

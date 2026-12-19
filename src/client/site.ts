@@ -24,7 +24,9 @@ function setLanguage(value: string) {
     element.textContent = translate(element.dataset.i18n as Label);
   }
   for (const element of document.querySelectorAll<HTMLElement>("[data-i18n-aria]")) {
-    element.setAttribute("aria-label", translate(element.dataset.i18nAria as Label));
+    const text = translate(element.dataset.i18nAria as Label);
+    const reference = element.dataset.i18nReference;
+    element.setAttribute("aria-label", reference ? text.replace("{reference}", reference) : text);
   }
   document.dispatchEvent(new Event("interface-language"));
 }
@@ -37,22 +39,6 @@ language.addEventListener("change", () => {
     // The current page can still use the chosen language.
   }
 });
-
-const filter = document.querySelector<HTMLSelectElement>("#article-filter");
-if (filter) {
-  const currentUrl = new URL(location.href);
-  const currentFilter = currentUrl.searchParams.get("lang");
-  const value = currentFilter === "ja" || currentFilter === "en" ? currentFilter : "all";
-  filter.value = value;
-  if (value !== "all") {
-    const template = document.querySelector<HTMLTemplateElement>(`[data-list-template="${value}"]`);
-    if (template) document.querySelector("[data-article-filter]")?.replaceWith(template.content.cloneNode(true));
-    else location.replace(`${filter.dataset.firstPage}?lang=${value}`);
-  }
-  filter.addEventListener("change", () => {
-    location.assign(filter.dataset.firstPage! + (filter.value === "all" ? "" : `?lang=${filter.value}`));
-  });
-}
 
 setLanguage(readLanguage());
 
