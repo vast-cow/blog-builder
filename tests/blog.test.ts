@@ -261,6 +261,13 @@ test("the fixture articles build with stable sources, native SVG and equivalent 
       const expectedUrls = orderSearchResults(display, titles, expected, order).map(({ url }) => url);
       assert.deepEqual(observed, expectedUrls, `${browser.name}: ${query}, ${order}`);
     }
+    for (const { mode, query, titles, recovered } of browser.recovery) {
+      const titleMatches = findTitleMatches(display, query);
+      assert.deepEqual(titles, titleMatches.map(({ url }) => url), `${browser.name}: ${mode} title matches`);
+      const hits = await searchShards(manifest, async (_, shard) => shards.get(shard.file), ["dns"], false);
+      assert.deepEqual(recovered, orderSearchResults(display, titleMatches, hits, "title-first").map(({ url }) => url),
+        `${browser.name}: ${mode} recovery`);
+    }
     assert.deepEqual(browser.fallback.urls, findTitleMatches(display, browser.fallback.query).map(({ url }) => url));
     assert.ok(!browser.fallback.loadedFullText, browser.name);
   }

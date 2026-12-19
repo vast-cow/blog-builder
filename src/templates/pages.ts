@@ -26,6 +26,10 @@ function searchDialog(base: URL) {
     <div lang="en">This browser supports title search only.</div>
     <div lang="ja">このブラウザーではタイトル検索のみ利用できます。</div>
   </div>
+  <div id="search-unavailable" role="status" hidden>
+    <div lang="en">Full-text search is temporarily unavailable. You can still search article titles.</div>
+    <div lang="ja">全文検索は一時的に利用できません。記事のタイトルは引き続き検索できます。</div>
+  </div>
   <div id="search-status" role="status" aria-live="polite"></div>
   <button type="button" id="search-retry" data-i18n="retry" hidden>Retry</button>
   <ol id="search-results" class="search-results"></ol>

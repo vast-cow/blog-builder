@@ -4,13 +4,7 @@ import type { SearchKind, SearchShard } from "../search/types.ts";
 import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
 
 const indexes = new Map<string, Promise<ReturnType<typeof restoreIndex>>>();
-const tokenize = (() => {
-  try {
-    return createIntlTokenizer();
-  } catch {
-    return undefined;
-  }
-})();
+const tokenize = typeof globalThis.Intl?.Segmenter === "function" ? createIntlTokenizer() : undefined;
 
 function load(base: string, kind: SearchKind, shard: SearchShard) {
   const url = new URL(shard.file, base).href;

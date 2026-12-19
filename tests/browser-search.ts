@@ -19,6 +19,7 @@ interface BrowserObservation {
   sample: TokenCount[];
   searches: SearchObservation[];
   fallback: { query: string; urls: string[] };
+  recovery: { mode: string; query: string; titles: string[]; recovered: string[] }[];
 }
 
 async function observeSearch(mixed: string): Promise<BrowserObservation> {
@@ -30,6 +31,10 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     }
   }
 
+  async function pause(ms: number) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   async function open(frame: HTMLIFrameElement) {
     const doc = frame.contentDocument!;
     const get = <T extends HTMLElement>(selector: string) => doc.querySelector<T>(selector)!;
@@ -38,7 +43,8 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     const order = get<HTMLSelectElement>("#search-order");
     const status = get("#search-status");
     const links = () => [...doc.querySelectorAll("#search-results a")].map((link) => link.getAttribute("href")!);
-    get("#search-open").click();
+    const launch = get("#search-open");
+    launch.click();
     await waitFor(() => links().length > 0, "recent articles");
     function input(value: string, includeCode: boolean, selected: SearchOrder) {
       code.checked = includeCode;
@@ -47,7 +53,10 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
       query.value = value;
       query.dispatchEvent(new Event("input"));
     }
-    return { input, links, status, code, notice: get("#search-limited") };
+    return {
+      input, links, status, code, query, launch, notice: get("#search-limited"), unavailable: get("#search-unavailable"),
+      retry: get<HTMLButtonElement>("#search-retry"), dialog: get<HTMLDialogElement>("#search-dialog"),
+    };
   }
 
   const segmenter = new Intl.Segmenter("ja", { granularity: "word" });
@@ -76,8 +85,116 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
       !limited.notice.querySelector("[lang=en]")?.textContent) {
     throw new Error("Title-only search did not disable code or show the bilingual notice.");
   }
-  await new Promise((resolve) => setTimeout(resolve, 350));
-  return { sample: [...counts], searches, fallback: { query, urls: limited.links() } };
+  if (!limited.retry.hidden) throw new Error("Unsupported-browser search offered a retry.");
+
+  const recovery: BrowserObservation["recovery"] = [];
+  for (const mode of ["creation", "runtime", "startup-timeout", "response-timeout", "fetch", "unsupported", "manifest", "documents"]) {
+    const frame = document.createElement("iframe");
+    frame.src = `./${mode}/`;
+    const loaded = new Promise<void>((resolve) => frame.addEventListener("load", () => resolve(), { once: true }));
+    document.body.append(frame);
+    await loaded;
+    const doc = frame.contentDocument!;
+    const attempts = () => Number(doc.documentElement.dataset.workerAttempts ?? 0);
+    if (mode === "manifest" || mode === "documents") {
+      const launch = doc.querySelector<HTMLButtonElement>("#search-open")!;
+      const retry = doc.querySelector<HTMLButtonElement>("#search-retry")!;
+      const status = doc.querySelector("#search-status")!;
+      launch.click();
+      await waitFor(() => !retry.hidden, `${mode} load error`);
+      if (status.textContent !== "Search could not load. Please try again.") throw new Error(`Missing ${mode} load error`);
+      if (!doc.querySelector<HTMLElement>("#search-unavailable")!.hidden || attempts() !== 0) {
+        throw new Error(`${mode} failure was treated as a Worker failure`);
+      }
+      retry.click();
+      await waitFor(() => !!doc.querySelector("#search-results a") && retry.hidden, `${mode} recovery`);
+      frame.remove();
+      continue;
+    }
+
+    const ui = await open(frame);
+    const queryValue = () => ui.query.value;
+    ui.input("Linux", true, "title-first");
+    if (mode === "unsupported") {
+      await waitFor(() => !ui.notice.hidden, "Worker unsupported notification");
+      if (!ui.code.disabled || ui.code.checked || !ui.retry.hidden || !ui.unavailable.hidden) {
+        throw new Error("An unsupported Worker did not enter title-only mode.");
+      }
+      frame.remove();
+      continue;
+    }
+
+    await waitFor(() => !ui.unavailable.hidden, `${mode} fallback`);
+    if (queryValue() !== "Linux" || JSON.stringify(ui.links()) !== JSON.stringify(limited.links()) ||
+        !ui.code.disabled || ui.code.checked ||
+        ui.retry.hidden || !ui.notice.hidden || !ui.unavailable.querySelector("[lang=ja]")?.textContent ||
+        !ui.unavailable.querySelector("[lang=en]")?.textContent) {
+      throw new Error(`${mode} did not preserve title search with the bilingual retry notice`);
+    }
+    if (mode !== "creation" && doc.documentElement.dataset.workerTerminated !== "true") {
+      throw new Error(`${mode} did not terminate the failed Worker`);
+    }
+
+    const nextQuery = "DNS";
+    ui.input(nextQuery, false, "title-first");
+    ui.dialog.close();
+    await waitFor(() => !ui.dialog.open, `${mode} dialog close`);
+    await pause(50); // Let the queued close event clear the previous request.
+    ui.launch.click();
+    await waitFor(() => ui.dialog.open && ui.links().length > 0, `${mode} title search`);
+    await pause(250);
+    if (attempts() !== 1 || queryValue() !== nextQuery || ui.retry.hidden) {
+      throw new Error(`${mode} retried without user action or lost the current query`);
+    }
+    const titles = ui.links();
+    ui.retry.click();
+    await waitFor(() => attempts() === 2 && ui.status.textContent === "" && ui.links().length > titles.length,
+      `${mode} full-text recovery`);
+    if (queryValue() !== nextQuery || ui.code.disabled || !ui.unavailable.hidden || !ui.retry.hidden) {
+      throw new Error(`${mode} did not restore the normal search controls`);
+    }
+    recovery.push({ mode, query: nextQuery, titles, recovered: ui.links() });
+    frame.remove();
+  }
+  return { sample: [...counts], searches, recovery, fallback: { query, urls: limited.links() } };
+}
+
+function setUpWorkerFailure(mode: string) {
+  const RealWorker = Worker;
+  const state = document.documentElement.dataset;
+  const realTimeout = window.setTimeout;
+  if (mode.endsWith("timeout")) {
+    const fasterTimeout: Window["setTimeout"] = (handler, delay, ...args) =>
+      realTimeout(handler, delay === 15_000 ? 300 : delay, ...args);
+    Object.defineProperty(window, "setTimeout", { value: fasterTimeout });
+  }
+  function createWorker(url: string | URL, options?: WorkerOptions) {
+    const attempt = Number(state.workerAttempts ?? 0) + 1;
+    state.workerAttempts = String(attempt);
+    if (attempt > 1 || mode === "fetch") {
+      const worker = new RealWorker(url, options);
+      const terminate = worker.terminate.bind(worker);
+      worker.terminate = () => {
+        state.workerTerminated = "true";
+        terminate();
+      };
+      return worker;
+    }
+    if (mode === "creation") throw new Error("Cannot create Worker");
+    const worker = new EventTarget();
+    if (mode !== "startup-timeout") {
+      setTimeout(() => worker.dispatchEvent(new MessageEvent("message", {
+        data: { ready: true, fullText: mode !== "unsupported" },
+      })), 0);
+    }
+    return Object.assign(worker, {
+      postMessage() {
+        if (mode === "runtime") setTimeout(() => worker.dispatchEvent(new ErrorEvent("error")), 0);
+      },
+      terminate() { state.workerTerminated = "true"; },
+    });
+  }
+  globalThis.Worker = createWorker as unknown as typeof Worker;
 }
 
 const mediaTypes: Record<string, string> = {
@@ -91,6 +208,9 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
   const browsers = await findBrowsers(config);
   return Promise.all(browsers.map(async (browser) => {
     let loadedFullText = false;
+    let failedIndex = false;
+    let failedManifest = false;
+    let failedDocuments = false;
     let processResult: (observation: BrowserObservation) => void;
     let processError: (error: Error) => void;
     const result = new Promise<BrowserObservation>((resolve, reject) => {
@@ -125,16 +245,33 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
           else processResult(observation);
           return;
         }
-        if (request.url === "/live/" || request.url === "/limited/") {
-          const setup = 'localStorage.clear(); localStorage.setItem("blog-interface-language", "en");' +
-            (request.url === "/limited/" ? "Intl.Segmenter = undefined;" : "");
-          return reply(html.replace("</head>", `<script>${setup}</script></head>`), "text/html");
-        }
-        const asset = /^\/(live|limited)\/((?:assets|search)\/[\w.-]+)$/.exec(request.url ?? "");
-        if (asset) {
-          const [, mode, path] = asset;
-          if (mode === "limited" && /^assets\/search-worker|^search\/(text|code)-/.test(path)) loadedFullText = true;
-          return reply(await readFile(join(output, path), "utf8"), mediaTypes[extname(path)]);
+        const mode = /^\/(live|limited|creation|runtime|startup-timeout|response-timeout|fetch|unsupported|manifest|documents)\/(?:(assets|search)\/([\w.-]+))?$/
+          .exec(request.url ?? "");
+        if (mode) {
+          const [, name, directory, file] = mode;
+          if (!directory) {
+            const setup = 'localStorage.clear(); localStorage.setItem("blog-interface-language", "en");' +
+              (name === "limited" ? "Intl.Segmenter = undefined;" :
+                (["live", "manifest", "documents"].includes(name) ? "" : `(${setUpWorkerFailure})(${JSON.stringify(name)});`));
+            return reply(html.replace("</head>", `<script>${setup}</script></head>`), "text/html");
+          }
+          if (name === "limited" && (/^search-worker/.test(file) || /^(text|code)-/.test(file))) loadedFullText = true;
+          if (name === "fetch" && !failedIndex && /^text-/.test(file)) {
+            failedIndex = true;
+            response.writeHead(503, { "Cache-Control": "no-store" }).end();
+            return;
+          }
+          if (name === "manifest" && !failedManifest && file === "manifest.json") {
+            failedManifest = true;
+            response.writeHead(503, { "Cache-Control": "no-store" }).end();
+            return;
+          }
+          if (name === "documents" && !failedDocuments && /^documents-/.test(file)) {
+            failedDocuments = true;
+            response.writeHead(503, { "Cache-Control": "no-store" }).end();
+            return;
+          }
+          return reply(await readFile(join(output, directory, file), "utf8"), mediaTypes[extname(file)]);
         }
         response.writeHead(404).end();
       } catch {
