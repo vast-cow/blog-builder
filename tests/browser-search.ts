@@ -67,6 +67,12 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
   for (const token of termsFor(mixed)) counts.set(token, (counts.get(token) ?? 0) + 1);
   const live = await open(document.querySelector<HTMLIFrameElement>("#live")!);
   const searches: SearchObservation[] = [];
+  for (const order of ["full-text-first", "title-first", "relevance"] as const) {
+    const query = "DNS";
+    live.input(query, false, order);
+    await waitFor(() => live.status.textContent === "", order);
+    searches.push({ query, terms: termsFor(query), includeCode: false, order, urls: live.links() });
+  }
   for (const [index, query] of ["Linux", "DNS 構築", "systemd 構", "C++", "WSL --import", ".gitignore",
     "/etc/hosts", "systemd-resolved", "bash apt", "Python スクリプト", "構", "Ｌｉｎｕｘ"].entries()) {
     for (const includeCode of [false, true]) {

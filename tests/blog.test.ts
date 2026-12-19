@@ -252,6 +252,8 @@ test("the fixture articles build with stable sources, native SVG and equivalent 
   const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
   for (const [index, browser] of (await checkBrowserSearch(search, base, output, workDirectory, mixed)).entries()) {
     assert.deepEqual(batches[index].at(-1)?.title, browser.sample, browser.name);
+    const dnsOrders = browser.searches.filter(({ query }) => query === "DNS");
+    assert.equal(new Set(dnsOrders.map(({ urls }) => JSON.stringify(urls))).size, 3, browser.name);
     for (const { query, terms, includeCode, order, urls: observed } of browser.searches) {
       const actual = await searchShards(manifest, async (_, shard) => shards.get(shard.file), terms, includeCode);
       const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
