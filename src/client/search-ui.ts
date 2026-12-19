@@ -8,6 +8,7 @@ import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
 const orderKey = "blog-search-order";
 const workerTimeout = 15_000;
 type FullTextState = "normal" | "unsupported" | "failed";
+type SearchState = "loading" | "error" | "recent" | "searching" | "complete" | "title-only";
 
 function readOrder(): SearchOrder {
   try {
@@ -44,7 +45,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   let debounce: ReturnType<typeof setTimeout> | undefined;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   let composing = false;
-  let statusLabel: Label | undefined;
+  let searchStatus: { state: SearchState; count: number } = { state: "loading", count: 0 };
   let loadFailed = false;
   let selectedOrder = readOrder();
   let results: { titles: DisplayDocument[]; hits: SearchHit[] } | undefined;
@@ -64,9 +65,27 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     updateRetry();
   }
 
-  function setStatus(label?: Label) {
-    statusLabel = label;
-    status.textContent = label ? translate(label) : "";
+  function renderStatus() {
+    const { state, count } = searchStatus;
+    const titles = () => translate(count === 1 ? "titleMatchOne" : "titleMatches").replace("{count}", String(count));
+    let message: string;
+    switch (state) {
+      case "loading": message = translate("loading"); break;
+      case "error": message = translate("searchError"); break;
+      case "recent": message = translate("latestArticles"); break;
+      case "searching": message = count ? translate("titleSearching").replace("{titles}", titles()) : translate("searching"); break;
+      case "complete": message = count
+        ? translate(count === 1 ? "resultCountOne" : "resultCount").replace("{count}", String(count))
+        : translate("noResults"); break;
+      case "title-only": message = count ? titles() : translate("noResults"); break;
+    }
+    status.dataset.state = state;
+    if (status.textContent !== message) status.textContent = message;
+  }
+
+  function setStatus(state: SearchState, count = 0) {
+    searchStatus = { state, count };
+    renderStatus();
     updateRetry();
   }
 
@@ -119,9 +138,8 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     setFullTextState(state);
     if (results) {
       results.hits = [];
-      displayOrderedResults();
+      if (composing) setStatus("title-only", displayOrderedResults());
     }
-    if (composing) setStatus();
     handleInput();
   }
 
@@ -160,16 +178,16 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
           }
           return;
         }
-        if ("error" in response) {
-          degradeFullText("failed");
-          return;
-        }
         if (response.id !== runningRequest?.id) return;
         clearTimeout(watchdog);
         runningRequest = undefined;
         if (response.id === requestId && !composing && dialog.open && results) {
+          if ("error" in response) {
+            degradeFullText("failed");
+            return;
+          }
           results.hits = response.hits;
-          setStatus(displayOrderedResults() ? undefined : "noResults");
+          setStatus("complete", displayOrderedResults());
         }
         sendPending();
       });
@@ -193,17 +211,17 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     if (!raw) {
       results = undefined;
       display(documents.slice(0, 20));
-      setStatus();
+      setStatus("recent");
       return;
     }
     const titles = findTitleMatches(documents, raw);
     results = { titles, hits: [] };
     display(titles);
     if (fullTextState !== "normal") {
-      setStatus(titles.length ? undefined : "noResults");
+      setStatus("title-only", titles.length);
       return;
     }
-    setStatus(titles.length ? "titleMatches" : "searching");
+    setStatus("searching", titles.length);
     const data = manifest;
     debounce = setTimeout(() => {
       pendingRequest = { id, query: raw, includeCode: code.checked, base, manifest: data };
@@ -220,7 +238,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       handleInput();
     } catch {
       loadFailed = true;
-      if (dialog.open) setStatus("searchError");
+      if (dialog.open) setStatus("error");
     }
   }
 
@@ -256,12 +274,12 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     cancelInput();
     composing = false;
   });
-  document.addEventListener("interface-language", () => setStatus(statusLabel));
+  document.addEventListener("interface-language", renderStatus);
 
   return () => {
     if (!dialog.open) dialog.showModal();
     query.focus();
-    if (loadFailed) setStatus("searchError");
+    if (loadFailed) setStatus("error");
     else void refresh();
   };
 }

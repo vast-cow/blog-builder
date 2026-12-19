@@ -54,7 +54,8 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
       query.dispatchEvent(new Event("input"));
     }
     return {
-      input, links, status, code, query, launch, notice: get("#search-limited"), unavailable: get("#search-unavailable"),
+      input, links, status, code, query, launch, order, language: get<HTMLSelectElement>("#ui-language"),
+      notice: get("#search-limited"), unavailable: get("#search-unavailable"),
       retry: get<HTMLButtonElement>("#search-retry"), dialog: get<HTMLDialogElement>("#search-dialog"),
     };
   }
@@ -66,11 +67,49 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
   const counts = new Map<string, number>();
   for (const token of termsFor(mixed)) counts.set(token, (counts.get(token) ?? 0) + 1);
   const live = await open(document.querySelector<HTMLIFrameElement>("#live")!);
+  function expectStatus(state: string, message: string) {
+    if (live.status.dataset.state !== state || live.status.textContent !== message) {
+      throw new Error(`Expected ${state}: ${message}, got ${live.status.dataset.state}: ${live.status.textContent}`);
+    }
+  }
+  function expectCount() {
+    const count = live.links().length;
+    if (new Set(live.links()).size !== count) throw new Error("Duplicate articles in result count.");
+    expectStatus("complete", count === 0 ? "No matching articles." : count === 1 ? "1 article found" : `${count} articles found`);
+  }
+  expectStatus("recent", "Latest articles");
+  if (live.links().length !== 20 || live.status.getAttribute("aria-live") !== "polite") {
+    throw new Error("The initial search view lost its recent articles or live status.");
+  }
+  live.input("iostream", false, "title-first");
+  expectStatus("searching", "Searching full text…");
+  await waitFor(() => live.status.dataset.state === "complete", "code excluded");
+  expectStatus("complete", "No matching articles.");
+  live.code.checked = true;
+  live.code.dispatchEvent(new Event("change"));
+  await waitFor(() => live.status.dataset.state === "complete", "code included");
+  expectStatus("complete", "1 article found");
+  if (live.links().length !== 1) throw new Error("The result count disagrees with code search.");
+  live.language.value = "ja";
+  live.language.dispatchEvent(new Event("change"));
+  expectStatus("complete", "1件の記事が見つかりました");
+  live.language.value = "en";
+  live.language.dispatchEvent(new Event("change"));
+  expectStatus("complete", "1 article found");
+
   const searches: SearchObservation[] = [];
   for (const order of ["full-text-first", "title-first", "relevance"] as const) {
     const query = "DNS";
-    live.input(query, false, order);
-    await waitFor(() => live.status.textContent === "", order);
+    if (order === "full-text-first") {
+      live.input(query, false, order);
+      expectStatus("searching", "2 title matches · Searching full text…");
+      await waitFor(() => live.status.dataset.state === "complete", order);
+    } else {
+      live.order.value = order;
+      live.order.dispatchEvent(new Event("change"));
+    }
+    expectStatus("complete", "3 articles found");
+    expectCount();
     searches.push({ query, terms: termsFor(query), includeCode: false, order, urls: live.links() });
   }
   for (const [index, query] of ["Linux", "DNS 構築", "systemd 構", "C++", "WSL --import", ".gitignore",
@@ -78,7 +117,8 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     for (const includeCode of [false, true]) {
       const order = (["full-text-first", "title-first", "relevance"] as const)[index % 3];
       live.input(query, includeCode, order);
-      await waitFor(() => ["", "No results."].includes(live.status.textContent ?? ""), query);
+      await waitFor(() => live.status.dataset.state === "complete", query);
+      expectCount();
       searches.push({ query, terms: termsFor(query), includeCode, order, urls: live.links() });
     }
   }
@@ -86,6 +126,9 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
   const limited = await open(document.querySelector<HTMLIFrameElement>("#limited")!);
   const query = "Linux";
   limited.input(query, false, "title-first");
+  if (limited.status.dataset.state !== "title-only" || limited.status.textContent !== `${limited.links().length} title matches`) {
+    throw new Error("Title search fallback did not display its count.");
+  }
   if (!limited.code.disabled || limited.notice.hidden ||
       !limited.notice.querySelector("[lang=ja]")?.textContent ||
       !limited.notice.querySelector("[lang=en]")?.textContent) {
@@ -154,7 +197,7 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     }
     const titles = ui.links();
     ui.retry.click();
-    await waitFor(() => attempts() === 2 && ui.status.textContent === "" && ui.links().length > titles.length,
+    await waitFor(() => attempts() === 2 && ui.status.dataset.state === "complete" && ui.links().length > titles.length,
       `${mode} full-text recovery`);
     if (queryValue() !== nextQuery || ui.code.disabled || !ui.unavailable.hidden || !ui.retry.hidden) {
       throw new Error(`${mode} did not restore the normal search controls`);
