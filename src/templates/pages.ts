@@ -4,7 +4,7 @@ import type { Post } from "../build/posts.ts";
 import { english } from "../client/labels.ts";
 import type { Label } from "../client/labels.ts";
 import { searchOrderLabels } from "../client/search-results.ts";
-import type { ParsedArticle } from "../markdown/markdown.ts";
+import type { ParsedArticle, RenderedArticle } from "../markdown/markdown.ts";
 import { escapeHtml as h } from "./html.ts";
 
 export const publicPath = (base: URL, path = "/") => base.pathname + path.replace(/^\//, "");
@@ -36,7 +36,7 @@ function searchDialog(base: URL) {
 </dialog>`;
 }
 
-function layout(base: URL, title: string, description: string, content: string, canonical?: string) {
+function layout(base: URL, title: string, description: string, content: string, canonical?: string, hasMath = false) {
   const path = (value: string) => h(publicPath(base, value));
   return `<!doctype html>
 <html lang="en">
@@ -47,7 +47,8 @@ function layout(base: URL, title: string, description: string, content: string, 
 <title>${h(title)}</title>
 ${canonical ? `<link rel="canonical" href="${h(new URL("." + canonical, base).href)}">` : ""}
 <link rel="alternate" type="application/rss+xml" title="${h(site.title)}" href="${path("/feed.xml")}">
-<link rel="stylesheet" href="${path("/assets/site.css")}">
+<link rel="stylesheet" href="${path("/assets/site.css")}">${hasMath ? `
+<link rel="stylesheet" href="${path("/assets/mathjax.css")}">` : ""}
 <script type="module" src="${path("/assets/site.js")}"></script>
 </head>
 <body>
@@ -110,7 +111,7 @@ export function articlesPage(base: URL, articles: ParsedArticle[], page: number)
 }
 
 export function articlePage(
-  base: URL, article: ParsedArticle, body: string,
+  base: URL, article: ParsedArticle, body: RenderedArticle,
   previous?: ParsedArticle, next?: ParsedArticle,
 ) {
   const { post } = article;
@@ -129,10 +130,10 @@ export function articlePage(
   <h1>${article.titleHtml}</h1>
   <p class="article-description">${h(post.description)}</p>
 </header>
-<div class="article-layout">${toc}<div class="prose">${body}</div></div>
+<div class="article-layout">${toc}<div class="prose">${body.html}</div></div>
 </article>
 ${previous || next ? `<nav class="adjacent-posts">${adjacent(previous, "previousArticle")}${adjacent(next, "nextArticle")}</nav>` : ""}`;
-  return layout(base, `${article.title} · ${site.title}`, post.description, content, articleUrl(post.id));
+  return layout(base, `${article.title} · ${site.title}`, post.description, content, articleUrl(post.id), body.hasMath);
 }
 
 export function notFoundPage(base: URL) {

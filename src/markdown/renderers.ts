@@ -10,49 +10,70 @@ import { escapeHtml } from "../templates/html.ts";
 const diagramId = "blog-rendered-diagram";
 const diagramSettings = { securityLevel: "strict", fontFamily: "system-ui, sans-serif" } as const;
 const mathSettings = {
-  loader: { load: ["input/tex", "output/svg", "ui/safe"] },
-  svg: { fontCache: "none" },
+  loader: { load: ["input/tex", "output/chtml", "ui/safe"] },
+  chtml: { adaptiveCSS: true, fontURL: "./fonts" },
 };
 
 const aliases: Record<string, string> = { cmd: "bat", conf: "ini", "c++": "cpp", ssh: "ssh-config" };
 
-export async function createRenderers(cache: string, versions: Record<string, string>) {
+export async function createRenderers(cache: string, mermaidVersion: string) {
   await mkdir(cache, { recursive: true });
   mermaid.initialize(diagramSettings);
   const themes = { light: "github-light", dark: "github-dark" } as const;
   const highlighter = await createHighlighter({ themes: Object.values(themes), langs: [] });
   let mathjax: ReturnType<typeof init> | undefined;
+  const mathCache = new Map<string, Promise<string>>();
 
-  async function cached(kind: string, source: string, settings: unknown, render: () => Promise<string>) {
-    const hash = createHash("sha256").update(JSON.stringify({ kind, source, settings, version: versions[kind] })).digest("hex");
+  async function renderMath(source: string, display: boolean) {
+    const mj = await (mathjax ??= init(mathSettings).then((instance) => {
+      // MathJax's Node entry point shares its output processor within the process.
+      instance.startup.output.clearCache();
+      return instance;
+    }));
+    const { adaptor } = mj.startup;
+    const node = await mj.tex2chtmlPromise(source, { display });
+    const [error] = adaptor.tags(node, "mjx-merror");
+    if (error) {
+      throw new Error(adaptor.getAttribute(error, "data-mjx-error") ?? "MathJax could not render this expression");
+    }
+    return `<span class="math ${display ? "math-display" : "math-inline"}">${adaptor.outerHTML(node)}</span>`;
+  }
+
+  async function cachedDiagram(source: string) {
+    const hash = createHash("sha256").update(JSON.stringify({
+      kind: "mermaid", source, settings: diagramSettings, version: mermaidVersion,
+    })).digest("hex");
     const file = join(cache, hash + ".html");
     try {
       return await readFile(file, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const html = await render();
+    const { svg } = await mermaid.render(diagramId, source);
     const temp = `${file}.${process.pid}.tmp`;
-    await writeFile(temp, html);
+    await writeFile(temp, svg);
     await rename(temp, file);
-    return html;
+    return svg;
   }
 
   return {
-    async math(source: string, display: boolean) {
-      const html = await cached("mathjax", source, { ...mathSettings, display }, async () => {
-        const mj = await (mathjax ??= init(mathSettings));
-        const svg = mj.startup.adaptor.outerHTML(await mj.tex2svgPromise(source, { display }));
-        if (svg.includes('data-mml-node="merror"')) {
-          throw new Error(svg.match(/data-mjx-error="([^"]+)"/)?.[1] ?? "MathJax could not render this expression");
-        }
-        return svg;
-      });
-      return `<span class="math ${display ? "math-display" : "math-inline"}">${html}</span>`;
+    math(source: string, display: boolean) {
+      const key = JSON.stringify([source, display]);
+      const cached = mathCache.get(key);
+      if (cached) return cached;
+      const result = renderMath(source, display);
+      mathCache.set(key, result);
+      return result;
+    },
+    async mathStylesheet() {
+      const mj = await mathjax;
+      if (!mj) throw new Error("MathJax was not initialized.");
+      const css = mj.startup.adaptor.cssText(mj.chtmlStylesheet());
+      if (!css.trim()) throw new Error("MathJax produced an empty stylesheet.");
+      return css;
     },
     async diagram(source: string, id: string) {
-      const svg = await cached("mermaid", source, diagramSettings, async () =>
-        (await mermaid.render(diagramId, source)).svg);
+      const svg = await cachedDiagram(source);
       const ids = new Set(Array.from(svg.matchAll(/\sid="([^"]+)"/g), (match) => match[1]));
       const namespace = (local: string) => local === diagramId ? id : `${id}-${encodeURIComponent(local)}`;
       return svg.replace(/(\sid=")([^"]+)"/g, (_, prefix: string, local: string) => `${prefix}${namespace(local)}"`)

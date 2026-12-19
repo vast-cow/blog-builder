@@ -31,6 +31,11 @@ export interface ParsedArticle {
   titleHtml: string;
 }
 
+export interface RenderedArticle {
+  html: string;
+  hasMath: boolean;
+}
+
 export function* walk(node: Nodes): Generator<Nodes> {
   yield node;
   if ("children" in node) {
@@ -155,36 +160,41 @@ function safeUrl(value: string): boolean {
 
 const wrap = (className: string, html: string) => `<div class="${className}">${html}</div>`;
 
-export async function renderArticle(article: ParsedArticle, renderers: Renderers, warn = console.warn): Promise<string> {
+export async function renderArticle(article: ParsedArticle, renderers: Renderers, warn = console.warn): Promise<RenderedArticle> {
   const { post, tree } = article;
-  const rendered = new Map<Nodes, string>();
+  const rendered = new Map<Nodes, { html: string; hasMath?: boolean }>();
   let diagram = 0;
+  let hasMath = false;
 
   for (const node of walk(tree)) {
     if (node.type !== "blogMath" && node.type !== "code") continue;
     const line = (node.position?.start.line ?? 1) + post.bodyLineOffset;
     try {
+      let html: string;
       if (node.type === "blogMath") {
-        rendered.set(node, await renderers.math(node.value.trim(), node.display));
+        html = await renderers.math(node.value.trim(), node.display);
       } else if (node.lang?.toLowerCase() === "mermaid") {
         const svg = await renderers.diagram(node.value, `mermaid-diagram-${++diagram}`);
-        rendered.set(node, `<figure class="diagram"><div class="diagram-scroll" tabindex="0">${svg}</div>
+        html = `<figure class="diagram"><div class="diagram-scroll" tabindex="0">${svg}</div>
 <button type="button" class="js-only diagram-zoom" data-i18n="zoomDiagram">Zoom diagram</button>
-<details><summary data-i18n="diagramSource">Diagram source</summary><pre><code>${escapeHtml(node.value)}</code></pre></details></figure>`);
+<details><summary data-i18n="diagramSource">Diagram source</summary><pre><code>${escapeHtml(node.value)}</code></pre></details></figure>`;
       } else {
         const code = await renderers.code(node.value, node.lang ?? "");
-        rendered.set(node, wrap("code-block", `<button type="button" class="js-only copy-code" data-i18n="copyCode">Copy code</button>${code}`));
+        html = wrap("code-block", `<button type="button" class="js-only copy-code" data-i18n="copyCode">Copy code</button>${code}`);
       }
+      rendered.set(node, { html, hasMath: node.type === "blogMath" });
     } catch (error) {
       warn(`${post.filename}:${line}: ${error instanceof Error ? error.message : String(error)}`);
       const escaped = escapeHtml(node.value);
-      rendered.set(node, node.type === "blogMath" ? `<code>${escaped}</code>` : `<pre><code>${escaped}</code></pre>`);
+      rendered.set(node, { html: node.type === "blogMath" ? `<code>${escaped}</code>` : `<pre><code>${escaped}</code></pre>` });
     }
   }
 
-  const generated: Handler = (_state, node) => ({
-    type: "raw", value: rendered.get(node as Nodes) ?? "",
-  });
+  const generated: Handler = (_state, node) => {
+    const result = rendered.get(node as Nodes);
+    hasMath ||= result?.hasMath ?? false;
+    return { type: "raw", value: result?.html ?? "" };
+  };
   const processor = unified()
     .use(remarkRehype, {
       footnoteLabel: english.footnotes,
@@ -208,5 +218,5 @@ export async function renderArticle(article: ParsedArticle, renderers: Renderers
     })
     .use(() => prepareHtml)
     .use(rehypeStringify, { allowDangerousHtml: true });
-  return processor.stringify(await processor.run(tree));
+  return { html: processor.stringify(await processor.run(tree)), hasMath };
 }

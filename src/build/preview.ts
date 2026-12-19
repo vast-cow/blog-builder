@@ -17,6 +17,7 @@ const mediaTypes: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
+  ".woff2": "font/woff2",
   ".xml": "application/xml; charset=utf-8",
 };
 
@@ -49,11 +50,13 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
     file = "404.html";
     contents = await readFile(join(directory, file));
   }
-  response.setHeader("Content-Type", mediaTypes[extname(file!)] ?? "application/octet-stream");
+  const extension = extname(file!);
+  const font = extension === ".woff2";
+  response.setHeader("Content-Type", mediaTypes[extension] ?? "application/octet-stream");
   response.setHeader("Vary", "Accept-Encoding");
   response.setHeader("Cache-Control", /^(?:search\/(?:text|code|documents)-[\da-f]{16})\.json$/.test(file!)
-    ? "public, max-age=31536000, immutable" : "no-cache");
-  if (contents.byteLength > 512 && /(?:^|,\s*)gzip(?:\s*;\s*q=(?!0(?:\.0*)?(?:\s*,|$))[\d.]+)?(?:\s*,|$)/i.test(request.headers["accept-encoding"] ?? "")) {
+    ? "public, max-age=31536000, immutable" : font ? "public, max-age=86400" : "no-cache");
+  if (!font && contents.byteLength > 512 && /(?:^|,\s*)gzip(?:\s*;\s*q=(?!0(?:\.0*)?(?:\s*,|$))[\d.]+)?(?:\s*,|$)/i.test(request.headers["accept-encoding"] ?? "")) {
     contents = await compress(contents);
     response.setHeader("Content-Encoding", "gzip");
   }

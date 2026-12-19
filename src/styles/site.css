@@ -107,14 +107,13 @@ pre { overflow: auto; margin: 0; padding: 1rem; white-space: pre; line-height: 1
 @media (prefers-color-scheme: dark) {
   .shiki, .shiki span { color: var(--shiki-dark); background-color: var(--shiki-dark-bg); }
 }
-.table-scroll, .math-display, .diagram-scroll, .diagram-full { overflow: auto; max-width: 100%; }
+.table-scroll, .diagram-scroll, .diagram-full { overflow: auto; max-width: 100%; }
 .table-scroll { margin-block: 1rem; }
 table { border-collapse: collapse; min-width: 100%; }
 th, td { border: 1px solid var(--line); padding: .45rem .65rem; }
 th { background: var(--wash); }
-.math-display { display: block; text-align: center; }
-.math-inline { display: inline-block; max-width: 100%; overflow: auto; vertical-align: bottom; }
-.math-inline mjx-container { white-space: nowrap; }
+.math-display { display: block; overflow-x: auto; }
+.math-display > mjx-container[display]:not([width="full"]) { width: max-content; min-width: 100%; }
 .diagram { margin: 1.4rem 0; }
 .diagram-scroll, .diagram-full { background: #fafaf8; color: #252b28; border: 1px solid var(--line); padding: .5rem; }
 .diagram-scroll svg { display: block; width: 100%; min-width: min(34rem, 100%); height: auto; }

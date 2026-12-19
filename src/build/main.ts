@@ -1,6 +1,7 @@
 import { build } from "esbuild";
-import { copyFile, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { search, siteBase } from "../../site.config.ts";
 import { parseArticle, renderArticle } from "../markdown/markdown.ts";
@@ -30,6 +31,21 @@ async function writeAssets(directory: string) {
       outdir: assets, splitting: true, minify: true, logLevel: "warning", chunkNames: "[name]-[hash]",
     }),
   ]);
+}
+
+async function writeMathAssets(directory: string, css: string) {
+  const assets = join(directory, "assets");
+  const requireFromMathJax = createRequire(import.meta.resolve("mathjax"));
+  const fontPackage = requireFromMathJax.resolve("@mathjax/mathjax-newcm-font/package.json");
+  const source = join(dirname(fontPackage), "chtml", "woff2");
+  const fonts = (await readdir(source)).filter((file) => file.endsWith(".woff2"));
+  if (fonts.length !== 105) {
+    throw new Error(`Expected 105 MathJax New Computer Modern fonts in ${source}, found ${fonts.length}.`);
+  }
+  const destination = join(assets, "fonts");
+  await mkdir(destination);
+  for (const file of fonts) await copyFile(join(source, file), join(destination, file));
+  await writeFile(join(assets, "mathjax.css"), css);
 }
 
 async function publish(staging: string, work: string) {
@@ -77,19 +93,19 @@ try {
   }));
   const pages = Math.max(1, Math.ceil(posts.length / pageSize));
   const save = (filename: string, contents: string) => writeFile(join(staging, filename), contents);
-  const versions = Object.fromEntries(await Promise.all(["mathjax", "mermaid"].map(async (name) => {
-    const data = JSON.parse(await readFile(resolve(root, "node_modules", name, "package.json"), "utf8"));
-    return [name, data.version];
-  })));
+  const mermaid = JSON.parse(await readFile(join(root, "node_modules/mermaid/package.json"), "utf8"));
   await writeAssets(staging);
-  const renderers = await createRenderers(join(cache, "render"), versions);
+  const renderers = await createRenderers(join(cache, "render"), mermaid.version);
   try {
+    let hasMath = false;
     for (const [index, article] of articles.entries()) {
       const { post } = article;
       const body = await renderArticle(article, renderers);
+      hasMath ||= body.hasMath;
       const html = articlePage(base, article, body, articles[index - 1], articles[index + 1]);
       await save(articleFilename(post.id), html);
     }
+    if (hasMath) await writeMathAssets(staging, await renderers.mathStylesheet());
   } finally {
     renderers.dispose();
   }

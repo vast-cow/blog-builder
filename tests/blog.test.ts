@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -93,11 +93,15 @@ $$z^2$$
   assert.match(article.search.code, /codeMarker/);
   assert.doesNotMatch(article.search.code, /flowchart/);
   const cache = await mkdtemp(join(tmpdir(), "blog-render-test-"));
-  const renderers = await createRenderers(cache, { mathjax: "test", mermaid: "test" });
+  const renderers = await createRenderers(cache, "test");
   try {
     const diagnostics: string[] = [];
-    const html = await renderArticle(article, renderers, (warning) => diagnostics.push(warning));
+    const body = await renderArticle(article, renderers, (warning) => diagnostics.push(warning));
+    const { html, hasMath } = body;
     assert.deepEqual(diagnostics, []);
+    assert.ok(hasMath);
+    assert.equal((html.match(/jax="CHTML"/g) ?? []).length, math.length);
+    assert.doesNotMatch(html, /jax="SVG"/);
     assert.match(html, /callout-tip/);
     assert.match(html, /callout-warning/);
     assert.match(html, /<td><span class="math math-inline"/);
@@ -111,7 +115,7 @@ $$z^2$$
       assert.ok(html.includes(`aria-label="Back to reference ${reference}"`));
       assert.ok(html.includes(`data-i18n-aria="footnoteBack" data-i18n-reference="${reference}"`));
     }
-    const page = articlePage(siteBase(), article, html);
+    const page = articlePage(siteBase(), article, body);
     const main = page.slice(page.indexOf("<main"), page.indexOf("</main>"));
     assert.doesNotMatch(main, /\b(?:href)?lang=|language-tag|class="translation"/);
     const diagramIds = Array.from(html.matchAll(/\sid="(mermaid-diagram-[^"]+)"/g), (match) => match[1]);
@@ -121,6 +125,63 @@ $$z^2$$
     renderers.dispose();
     await rm(cache, { recursive: true, force: true });
   }
+});
+
+test("math assets cover every article across builds and disappear when all conversions fail", { timeout: 90_000 }, async (t) => {
+  const { build, directory, posts, output } = await createBuildFixture(t);
+  const source = (body: string) => `---\ntitle: Math\ndescription: Formula examples\npubDatetime: 2026-01-01T00:00:00Z\n---\n${body}\n`;
+  await Promise.all([
+    appendFile(join(directory, "site.config.ts"), '\nsite.publicUrl = "https://example.com/blog/nested/";\n'),
+    writeFile(join(posts, "first.md"), source(String.raw`\(\frac{x}{y}\) and \(\frac{x}{y}\)
+
+\[\frac{x}{y}\]`)),
+    writeFile(join(posts, "second.md"), source(String.raw`$$\sqrt{z}$$`)),
+    writeFile(join(posts, "invalid.md"), source(String.raw`\(\frac{<&\)`)),
+    writeFile(join(posts, "plain.md"), source(String.raw`Regular text.
+
+[^unused]: \(x^2\)`)),
+  ]);
+  const published = (file: string) => readFile(join(output, file), "utf8");
+  const assets = join(output, "assets");
+  let previousCss: string | undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = build();
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stderr, /^invalid\.md:6: Missing close brace\s*$/);
+    const css = await published("assets/mathjax.css");
+    assert.match(css, /mjx-mfrac\s*\{/);
+    assert.match(css, /mjx-msqrt\s*\{/);
+    if (previousCss !== undefined) assert.equal(css, previousCss);
+    previousCss = css;
+    const fonts = await readdir(join(assets, "fonts"));
+    assert.equal(fonts.length, 105);
+    const fontUrls = [...css.matchAll(/url\(([^)]+)\)/g)].map((match) => match[1]);
+    assert.ok(fontUrls.length > 0);
+    for (const url of fontUrls) {
+      assert.match(url, /^"\.\/fonts\/[\w-]+\.woff2"$/);
+      assert.ok(fonts.includes(url.slice('"./fonts/'.length, -1)));
+    }
+    const first = await published("first.html");
+    const second = await published("second.html");
+    for (const html of [first, second]) {
+      assert.match(html, /<link rel="stylesheet" href="\/blog\/nested\/assets\/mathjax\.css">/);
+      assert.doesNotMatch(html, /<svg|<script[^>]+src="[^"]*mathjax/i);
+    }
+    assert.equal((first.match(/jax="CHTML"[^>]*>/g) ?? []).length, 3);
+    assert.equal((first.match(/jax="CHTML"[^>]*display="true"/g) ?? []).length, 1);
+    assert.match(second, /jax="CHTML"[^>]*display="true"/);
+    const invalid = await published("invalid.html");
+    assert.match(invalid, /<code>\\frac\{&lt;&amp;<\/code>/);
+    assert.doesNotMatch(invalid, /<mjx-/);
+    for (const file of ["invalid.html", "plain.html", "index.html", "404.html"]) {
+      assert.doesNotMatch(await published(file), /mathjax\.css/);
+    }
+  }
+  await Promise.all([rm(join(posts, "first.md")), rm(join(posts, "second.md"))]);
+  const result = build();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stderr, /^invalid\.md:6: Missing close brace\s*$/);
+  assert.ok(!(await readdir(assets)).some((file) => file === "mathjax.css" || file === "fonts"));
 });
 
 test("both index layouts retain the union of four batches and maximum counts per article and field", () => {
@@ -188,7 +249,7 @@ test("malformed code fences report mismatched and unclosed delimiters", () => {
   assert.match(warnings[1], /unclosed code fence/);
 });
 
-test("the fixture articles build with stable sources, native SVG and equivalent browser search rankings", { timeout: 150_000 }, async (t) => {
+test("the fixture articles build with stable sources, static math and equivalent browser search rankings", { timeout: 150_000 }, async (t) => {
   const { posts: input, output, work: workDirectory, build } = await createBuildFixture(t, true);
   const posts = await loadPosts(input);
   assert.ok(posts.length > pageSize, "The fixture must exercise pagination");
@@ -210,13 +271,13 @@ test("the fixture articles build with stable sources, native SVG and equivalent 
   const listedUrls = [];
   for (let page = 1; page <= pages; page++) {
     const html = await readFile(join(output, listFilename(page)), "utf8");
-    assert.doesNotMatch(html, /article-filter|data-list-template|search-language|language-tag|\?lang=/);
+    assert.doesNotMatch(html, /article-filter|data-list-template|search-language|language-tag|\?lang=|mathjax\.css/);
     listedUrls.push(...Array.from(html.matchAll(/<h2><a href="([^"]+)">/g), (match) => match[1]));
   }
   assert.deepEqual(listedUrls, urls);
   const featured = await readFile(join(output, articleFilename("Linux DNS #+ 日本語")), "utf8");
-  assert.match(featured, /class="math math-display"/);
-  assert.match(featured, /class="math math-inline"/);
+  assert.match(featured, /class="math math-display"><mjx-container[^>]+jax="CHTML"/);
+  assert.match(featured, /class="math math-inline"><mjx-container[^>]+jax="CHTML"/);
   assert.match(featured, /<svg[^>]+data-mermaid-version/);
   assert.match(featured, /class="shiki/);
   const feed = await readFile(join(output, "feed.xml"), "utf8");
