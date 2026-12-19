@@ -9,12 +9,16 @@ npm run preview
 
 Open http://localhost:4173/. Edit the site title in `site.config.ts`. Set `BLOG_PUBLIC_URL` to the site's public base URL before running `npm run build`, then publish `dist/` to a static web server.
 
-Run `npm run check` for type checking, `npm test` for automated verification, or `npm run clean` to remove the build output and cache.
+Run `npm run check` for type checking, `npm test` for automated verification, or `npm run clean` to remove the build output and cache. Tests use dedicated articles and temporary build directories. The browser tests run in every enabled search browser.
 
 ## Search browsers
 
 The build uses installed browsers to segment articles. On Linux, install Google Chrome (`google-chrome` or `google-chrome-stable`), Chromium (`chromium` or `chromium-browser`), Firefox (`firefox`), and WebKitGTK's `MiniBrowser` to index vocabulary from all four. WebKitGTK also requires `Xvfb`. Install the distribution package that provides `MiniBrowser`, often a WebKitGTK development package.
 
-Configure `search` in `site.config.ts`. Set each `search.browsers` entry to `true` to auto-detect it, `false` to disable it, or a string such as `"/opt/google/chrome/google-chrome"` to select an executable. Auto-detection skips missing browsers. At least one enabled browser must be available, and an invalid explicit executable fails the build. Set `search.concurrency` to limit simultaneous browsers and `search.timeout` to adjust the browser timeout in milliseconds. A browser failure leaves the previous `dist/` intact.
+Configure `search` in `site.config.ts`. Set each `search.browsers` entry to `true` to auto-detect it, `false` to disable it, or a string such as `"/opt/google/chrome/google-chrome"` to select an executable. The build requires at least one enabled browser and verifies that every enabled executable is available before it starts. If WebKitGTK is enabled, `Xvfb` must be on `PATH`. A browser failure leaves the previous `dist/` intact.
 
-The build reuses per-article results in `.cache/search/` for unchanged searchable content and browser versions. Use `npm run build -- --refresh-search-cache` to regenerate results for all selected browsers, or set `search.cache` to `false` to bypass the cache. Visitors use their browser's own `Intl.Segmenter`. Browsers without it can search article titles.
+Set `search.concurrency` to limit simultaneous browsers and `search.timeout` to set the browser startup and per-batch deadlines in milliseconds. Uncached articles are transferred in batches targeting 1 MiB of UTF-8 JSON. A larger article travels in its own batch.
+
+The build reuses per-article results in `.cache/search/` for unchanged searchable content and browser versions. After a successful build it removes entries for deleted or renamed articles, including entries from disabled browsers. Use `npm run build -- --refresh-search-cache` to regenerate results for all enabled browsers. Setting `search.cache` to `false` bypasses cache reads, writes, and cleanup even with the refresh flag.
+
+Visitors use their browser's own `Intl.Segmenter`. Browsers without full-text support can search article titles. If full-text search fails temporarily, visitors can continue searching titles and use **Retry** to restore full-text and code search.
