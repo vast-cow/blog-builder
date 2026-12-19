@@ -3,6 +3,7 @@ import { articleUrl, listFilename, pageSize } from "../build/posts.ts";
 import type { Language, Post } from "../build/posts.ts";
 import { english } from "../client/labels.ts";
 import type { Label } from "../client/labels.ts";
+import { searchOrderLabels } from "../client/search-results.ts";
 import type { ParsedArticle } from "../markdown/markdown.ts";
 import { escapeHtml as h } from "./html.ts";
 
@@ -17,6 +18,8 @@ function languages() {
 }
 
 function searchDialog(base: URL) {
+  const orders = Object.entries(searchOrderLabels).map(([value, key]) =>
+    `<option value="${value}" data-i18n="${key}">${english[key]}</option>`).join("");
   return `<dialog id="search-dialog" class="search-dialog" data-manifest="${h(publicPath(base, "/search/manifest.json"))}" aria-labelledby="search-heading">
   <div class="dialog-header"><h2 id="search-heading" data-i18n="search">Search</h2>
     <form method="dialog"><button type="submit" data-i18n="close">Close</button></form></div>
@@ -25,6 +28,7 @@ function searchDialog(base: URL) {
   <div class="search-options">
     <label><input id="search-code" type="checkbox"> ${label("includeCode")}</label>
     <label>${label("articleLanguage")} <select id="search-language">${languages()}</select></label>
+    <label>${label("sortOrder")} <select id="search-order">${orders}</select></label>
   </div>
   <div id="search-status" role="status" aria-live="polite"></div>
   <button type="button" id="search-retry" data-i18n="retry" hidden>Retry</button>

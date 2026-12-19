@@ -1,11 +1,27 @@
+import type { SearchHit } from "../search/engine.ts";
 import type { DisplayDocument, SearchManifest } from "../search/types.ts";
 import type { Label } from "./labels.ts";
+import { findTitleMatches, orderSearchResults, searchOrderLabels } from "./search-results.ts";
+import type { SearchOrder } from "./search-results.ts";
 import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
+
+const orderKey = "blog-search-order";
+
+function readOrder(): SearchOrder {
+  try {
+    const stored = localStorage.getItem(orderKey);
+    if (stored !== null && Object.hasOwn(searchOrderLabels, stored)) return stored as SearchOrder;
+  } catch {
+    // Browser storage can be disabled.
+  }
+  return "full-text-first";
+}
 
 export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label) => string) {
   const query = dialog.querySelector<HTMLInputElement>("#search-query")!;
   const code = dialog.querySelector<HTMLInputElement>("#search-code")!;
   const language = dialog.querySelector<HTMLSelectElement>("#search-language")!;
+  const order = dialog.querySelector<HTMLSelectElement>("#search-order")!;
   const list = dialog.querySelector<HTMLOListElement>("#search-results")!;
   const status = dialog.querySelector<HTMLElement>("#search-status")!;
   const retry = dialog.querySelector<HTMLButtonElement>("#search-retry")!;
@@ -17,12 +33,15 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   let loading: Promise<void> | undefined;
   let worker: Worker | undefined;
   let workerReady = false;
-  let queuedRequest: WorkerRequest | undefined;
+  let pendingRequest: WorkerRequest | undefined;
   let requestId = 0;
   let timer: ReturnType<typeof setTimeout>;
   let composing = false;
   let statusLabel: Label | undefined;
   let failed = false;
+  let selectedOrder = readOrder();
+  let results: { visible: DisplayDocument[]; titles: DisplayDocument[]; hits: SearchHit[] } | undefined;
+  order.value = selectedOrder;
 
   function setStatus(label?: Label) {
     statusLabel = label;
@@ -44,6 +63,13 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     }));
   }
 
+  function displayOrderedResults() {
+    if (!results) return;
+    const ordered = orderSearchResults(results.visible, results.titles, results.hits, selectedOrder);
+    display(ordered);
+    return ordered.length;
+  }
+
   function load() {
     if (manifest) return Promise.resolve();
     return loading ??= (async () => {
@@ -58,37 +84,42 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     })().finally(() => { loading = undefined; });
   }
 
+  function resetWorker() {
+    worker?.terminate();
+    worker = undefined;
+    workerReady = false;
+    pendingRequest = undefined;
+  }
+
   function searchWorker() {
     if (worker) return worker;
-    worker = new Worker(new URL("./search-worker.js", import.meta.url), { type: "module" });
-    worker.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
+    const activeWorker = new Worker(new URL("./search-worker.js", import.meta.url), { type: "module" });
+    worker = activeWorker;
+    activeWorker.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
+      if (activeWorker !== worker) return;
       const response = event.data;
       if ("ready" in response) {
         workerReady = true;
-        if (queuedRequest?.id === requestId && !composing && dialog.open) worker?.postMessage(queuedRequest);
-        queuedRequest = undefined;
+        if (pendingRequest?.id === requestId && !composing && dialog.open) activeWorker.postMessage(pendingRequest);
         return;
       }
-      if (response.id !== requestId || composing || !dialog.open) return;
+      if (response.id !== requestId || composing || !dialog.open || !results) return;
+      pendingRequest = undefined;
       if ("error" in response) {
         setStatus("searchError");
         return;
       }
-      const scores = new Map(response.hits.map(({ id, score }) => [id, score]));
-      const results = visibleDocuments().filter(({ id }) => scores.has(id))
-        .sort((a, b) => scores.get(b.id)! - scores.get(a.id)!);
-      display(results);
-      setStatus(results.length ? undefined : "noResults");
+      results.hits = response.hits;
+      setStatus(displayOrderedResults() ? undefined : "noResults");
     });
-    worker.addEventListener("error", (event) => {
+    activeWorker.addEventListener("error", (event) => {
       event.preventDefault();
-      worker?.terminate();
-      worker = undefined;
-      workerReady = false;
-      queuedRequest = undefined;
-      if (dialog.open && query.value.trim() && !composing) setStatus("searchError");
+      if (activeWorker !== worker) return;
+      const current = pendingRequest?.id === requestId;
+      resetWorker();
+      if (current && dialog.open && !composing) setStatus("searchError");
     });
-    return worker;
+    return activeWorker;
   }
 
   function visibleDocuments() {
@@ -100,25 +131,22 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     const id = ++requestId;
     if (!dialog.open || composing || !manifest) return;
     const raw = query.value.trim();
+    const visible = visibleDocuments();
     if (!raw) {
-      display(visibleDocuments().slice(0, 20));
+      results = undefined;
+      display(visible.slice(0, 20));
       setStatus();
       return;
     }
-    const normalize = (value: string) => value.normalize("NFKC").toLowerCase();
-    const titleTerms = normalize(raw).split(/\s+/);
-    const titles = visibleDocuments().filter((post) => {
-      const title = normalize(post.title);
-      return titleTerms.every((term) => title.includes(term));
-    });
+    const titles = findTitleMatches(visible, raw);
+    results = { visible, titles, hits: [] };
     display(titles);
     setStatus(titles.length ? "titleMatches" : "searching");
     timer = setTimeout(() => {
       try {
-        const request: WorkerRequest = { id, query: raw, includeCode: code.checked, base, manifest: manifest! };
         const activeWorker = searchWorker();
-        if (workerReady) activeWorker.postMessage(request);
-        else queuedRequest = request;
+        pendingRequest = { id, query: raw, includeCode: code.checked, base, manifest: manifest! };
+        if (workerReady) activeWorker.postMessage(pendingRequest);
       } catch {
         setStatus("searchError");
       }
@@ -149,7 +177,19 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   query.addEventListener("input", handleInput);
   code.addEventListener("change", handleInput);
   language.addEventListener("change", handleInput);
-  retry.addEventListener("click", refresh);
+  order.addEventListener("change", () => {
+    selectedOrder = order.value as SearchOrder;
+    try {
+      localStorage.setItem(orderKey, selectedOrder);
+    } catch {
+      // The current page can still use the chosen order.
+    }
+    displayOrderedResults();
+  });
+  retry.addEventListener("click", () => {
+    resetWorker();
+    void refresh();
+  });
   dialog.addEventListener("close", () => {
     clearTimeout(timer);
     requestId++;
