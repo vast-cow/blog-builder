@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { search } from "../site.config.ts";
@@ -21,9 +21,14 @@ test("browser configuration failures and invalid responses preserve published ou
     writeFile(join(output, "existing.txt"), "previous output"),
   ]);
   const wrapper = join(directory, "browser");
+  const detected = join(directory, "google-chrome");
+  await symlink(process.execPath, detected);
   const attempts = [
     { browsers: disabled, error: /all search browsers are disabled/i },
-    { browsers: { ...disabled, chrome: true }, path: directory, error: /no enabled search browser was found/i },
+    { browsers: { ...disabled, firefox: true }, path: directory, error: /Missing search browser requirements: firefox/ },
+    { browsers: { ...disabled, chrome: true, chromium: true, firefox: join(directory, "missing-firefox") },
+      path: directory, error: /requirements: chromium .*firefox .*missing-firefox/ },
+    { browsers: { ...disabled, webkitgtk: detected }, path: directory, error: /Xvfb \(required by webkitgtk\)/ },
     { browsers: { ...disabled, chrome: join(directory, "missing") }, error: /missing or cannot be executed/ },
     { browsers: { ...disabled, chrome: wrapper }, script: "process.exit(42);", error: /exit code 42/ },
     { browsers: { ...disabled, chrome: wrapper }, script: "setInterval(() => {}, 1000);", error: /timed out after 1000 ms/i },
@@ -53,11 +58,14 @@ test("browser configuration failures and invalid responses preserve published ou
     const result = build([], path);
     assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr);
     assert.match(result.stderr, error);
-    assert.match(result.stderr, /In site.config.ts/);
+    if (browsers !== disabled) assert.match(result.stderr, /In site.config.ts/);
     if (timesOut) assert.match(result.stdout, /0 cached, 2 to segment/);
     assert.deepEqual(await readdir(output), ["existing.txt"]);
     assert.equal(await readFile(join(output, "existing.txt"), "utf8"), "previous output");
-    assert.deepEqual(await readdir(cache), []);
+    assert.deepEqual(await readdir(cache).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }), []);
   }
 });
 

@@ -8,7 +8,9 @@ import type { search } from "../../site.config.ts";
 
 export type SearchConfig = typeof search;
 type BrowserName = keyof SearchConfig["browsers"];
-interface Browser { name: BrowserName; executable: string }
+export type Browser = { executable: string } & (
+  { name: Exclude<BrowserName, "webkitgtk"> } | { name: "webkitgtk"; xvfb: string }
+);
 
 const commands: Record<BrowserName, string[]> = {
   chrome: ["google-chrome", "google-chrome-stable"],
@@ -50,23 +52,36 @@ export async function findBrowsers(config: SearchConfig) {
   const enabled = (Object.keys(commands) as BrowserName[]).filter((name) => config.browsers[name] !== false);
   if (!enabled.length) throw new Error("All search browsers are disabled. Enable at least one browser.");
   const browsers: Browser[] = [];
+  const missing: string[] = [];
   for (const name of enabled) {
     const setting = config.browsers[name];
-    if (typeof setting === "string") {
-      const path = setting && await findCommand(setting);
-      if (!path) throw new Error(`The configured ${name} executable ${JSON.stringify(setting)} is missing or cannot be executed.`);
-      browsers.push({ name, executable: path });
-      continue;
-    }
     let path: string | undefined;
-    for (const command of commands[name]) {
-      path = await findCommand(command);
-      if (path) break;
+    if (typeof setting === "string") {
+      path = setting && await findCommand(setting);
+    } else {
+      for (const command of commands[name]) {
+        path = await findCommand(command);
+        if (path) break;
+      }
+      if (!path && name === "webkitgtk") path = await findMiniBrowser();
     }
-    if (!path && name === "webkitgtk") path = await findMiniBrowser();
-    if (path) browsers.push({ name, executable: path });
+    if (!path) {
+      const expected = typeof setting === "string" ? JSON.stringify(setting) : commands[name].join(" or ");
+      missing.push(`${name} (${expected} is missing or cannot be executed)`);
+    }
+    if (name === "webkitgtk") {
+      const xvfb = await findCommand("Xvfb");
+      if (!xvfb) missing.push("Xvfb (required by webkitgtk)");
+      if (xvfb && path) browsers.push({ name, executable: path, xvfb });
+    } else if (path) {
+      browsers.push({ name, executable: path });
+    }
   }
-  if (!browsers.length) throw new Error(`No enabled search browser was found (${enabled.join(", ")}).`);
+  if (missing.length) {
+    throw new Error(`Missing search browser requirements: ${missing.join(", ")}.\n` +
+      "In site.config.ts, set search.browsers entries to executable paths or false to disable them. " +
+      "To use WebKitGTK, make Xvfb available on PATH.");
+  }
   return browsers;
 }
 
@@ -147,7 +162,7 @@ export async function withBrowser<T>(
     signal.throwIfAborted();
     await mkdir(profile, { recursive: true });
     if (name === "webkitgtk") {
-      display = start("Xvfb", ["-displayfd", "3", "-screen", "0", "1024x768x24", "-nolisten", "tcp"], env, true);
+      display = start(browser.xvfb, ["-displayfd", "3", "-screen", "0", "1024x768x24", "-nolisten", "tcp"], env, true);
       const ready = new Promise<string>((resolve, reject) => {
         let number = "";
         display!.display!.on("data", (chunk: Buffer) => {

@@ -6,6 +6,7 @@ import { search, siteBase } from "../../site.config.ts";
 import { parseArticle, renderArticle } from "../markdown/markdown.ts";
 import { createRenderers } from "../markdown/renderers.ts";
 import { combineSegmentations, writeSearchData } from "../search/build.ts";
+import { findBrowsers } from "../search/browsers.ts";
 import { collectSegmentations } from "../search/segmentation.ts";
 import type { DisplayDocument } from "../search/types.ts";
 import { rss, sitemap } from "../templates/feeds.ts";
@@ -48,6 +49,7 @@ async function publish(staging: string, work: string) {
 }
 
 const start = performance.now();
+const browsers = await findBrowsers(search);
 const posts = await loadPosts(join(root, "posts"));
 await mkdir(cache, { recursive: true });
 const lockPath = join(cache, "build.lock");
@@ -63,6 +65,7 @@ try {
   await mkdir(staging);
   const articles = posts.map((post) => parseArticle(post));
   const segmented = combineSegmentations(await collectSegmentations(articles.map(({ search }) => search), search, {
+    browsers,
     cacheDirectory: join(cache, "search"),
     workDirectory: work,
     refresh: process.argv.slice(2).includes("--refresh-search-cache"),

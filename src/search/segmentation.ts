@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { findBrowsers, withBrowser } from "./browsers.ts";
-import type { SearchConfig } from "./browsers.ts";
+import type { Browser, SearchConfig } from "./browsers.ts";
 import { isSearchToken } from "./tokenize.ts";
 import { searchFields } from "./types.ts";
 import type { SearchDocument, SegmentedDocument } from "./types.ts";
@@ -170,14 +170,14 @@ async function writeCache(path: string, key: string, document: SegmentedDocument
 
 export async function collectSegmentations(
   documents: readonly SearchDocument[], config: SearchConfig,
-  options: { cacheDirectory: string; workDirectory: string; refresh?: boolean },
+  options: { cacheDirectory: string; workDirectory: string; refresh?: boolean; browsers?: Browser[] },
 ): Promise<SegmentedDocument[][]> {
   try {
     if (!Number.isInteger(config.concurrency) || config.concurrency < 1) throw new Error("Search concurrency must be a positive integer.");
     if (!Number.isInteger(config.timeout) || config.timeout < 1 || config.timeout > 2_147_483_647) {
       throw new Error("Search timeout must be a positive number of milliseconds up to 2147483647.");
     }
-    const browsers = await findBrowsers(config);
+    const browsers = options.browsers ?? await findBrowsers(config);
     const script = (await build({
       entryPoints: [fileURLToPath(bundleEntry)], bundle: true, write: false,
       platform: "browser", format: "esm", target: ["chrome120", "firefox121", "safari17"], minify: true,
