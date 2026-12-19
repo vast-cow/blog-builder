@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { findBrowsers, searchBrowserNames, withBrowser } from "./browsers.ts";
 import type { Browser, SearchConfig, VisitBrowser } from "./browsers.ts";
+import { createDocumentSegmenter } from "./segment-documents.ts";
 import { isSearchToken } from "./tokenize.ts";
 import { searchFields } from "./types.ts";
 import type { SearchDocument, SegmentedDocument } from "./types.ts";
@@ -281,7 +282,7 @@ export async function cleanSearchCache(directory: string, articleIds: readonly s
   const warn = (error: unknown) => console.warn("Could not clean up the search cache.", error);
   try {
     if (await isCacheDirectory(directory)) {
-      for (const name of searchBrowserNames) {
+      for (const name of [...searchBrowserNames, "icu4x"]) {
         const path = join(directory, name);
         try {
           if (!await isCacheDirectory(path)) continue;
@@ -335,40 +336,47 @@ export async function collectSegmentations(
     const results: SegmentedDocument[][] = [];
     let next = 0;
     const work = await mkdtemp(join(options.workDirectory, "browsers-"));
+    async function processSource(
+      name: string, version: string, fingerprint: unknown[],
+      segment: (documents: SearchDocument[], save: (documents: SegmentedDocument[]) => Promise<void>) => Promise<void>,
+    ) {
+      const directory = join(options.cacheDirectory, name);
+      const entries = [];
+      for (const { source, filename, hash } of inputs) {
+        abort.signal.throwIfAborted();
+        const path = join(directory, filename);
+        const key = digest(JSON.stringify([cacheVersion, ...fingerprint, hash]));
+        const cached = config.cache && !options.refresh ? await readCache(path, key, source) : undefined;
+        entries.push({ source, path, key, cached });
+      }
+      const missing = entries.filter(({ cached }) => !cached);
+      console.log(`Search segmentation ${name} (${version}): ${entries.length - missing.length} cached, ${missing.length} to segment.`);
+      if (missing.length) {
+        abort.signal.throwIfAborted();
+        let saved = 0;
+        await segment(missing.map(({ source }) => source), async (segmented) => {
+          if (config.cache && saved === 0) await mkdir(directory, { recursive: true });
+          for (const document of segmented) {
+            abort.signal.throwIfAborted();
+            const entry = missing[saved++];
+            if (config.cache) await writeCache(entry.path, entry.key, document);
+            entry.cached = document;
+          }
+        });
+      }
+      return entries.map(({ cached }) => cached!);
+    }
+
     async function processBrowsers() {
       while (!abort.signal.aborted && next < browsers.length) {
         const index = next++;
         const browser = browsers[index];
         results[index] = await withBrowser(browser, join(work, browser.name), config.timeout, abort.signal, async ({ version, visit }) => {
-          const fingerprint = [cacheVersion, tokenizer, browser.name, browser.executable, version];
-          const directory = join(options.cacheDirectory, browser.name);
-          const entries: { source: SearchDocument; path: string; key: string; cached?: SegmentedDocument }[] = [];
-          for (const { source, filename, hash } of inputs) {
-            abort.signal.throwIfAborted();
-            const path = join(directory, filename);
-            const key = digest(JSON.stringify([...fingerprint, hash]));
-            const cached = config.cache && !options.refresh ? await readCache(path, key, source) : undefined;
-            entries.push({ source, path, key, cached });
-          }
-          const missing = entries.filter(({ cached }) => !cached);
-          console.log(`Search segmentation ${browser.name} (${version}): ${entries.length - missing.length} cached, ${missing.length} to segment.`);
-          if (missing.length) {
-            abort.signal.throwIfAborted();
+          return processSource(browser.name, version, [tokenizer, browser.name, browser.executable, version], async (missing, save) => {
             const endpoint = await (server ??= serveSegmentation(script));
-            let saved = 0;
-            const count = await endpoint.run(browser.name, missing.map(({ source }) => source), visit, config.timeout,
-              async (segmented) => {
-                if (config.cache && saved === 0) await mkdir(directory, { recursive: true });
-                for (const document of segmented) {
-                  abort.signal.throwIfAborted();
-                  const entry = missing[saved++];
-                  if (config.cache) await writeCache(entry.path, entry.key, document);
-                  entry.cached = document;
-                }
-              });
+            const count = await endpoint.run(browser.name, missing, visit, config.timeout, save);
             console.log(`Search segmentation ${browser.name}: processed ${count} batch(es).`);
-          }
-          return entries.map(({ cached }) => cached!);
+          });
         });
       }
     }
@@ -379,6 +387,18 @@ export async function collectSegmentations(
       await Promise.all(Array.from({ length: Math.min(config.concurrency, browsers.length) }, () =>
         processBrowsers().catch((error: unknown) => abort.abort(error))));
       abort.signal.throwIfAborted();
+      const icuPackage = new URL("../package.json", import.meta.resolve("icu"));
+      const { version } = JSON.parse(await readFile(icuPackage, "utf8"));
+      const implementation = config.cache ? digest(await readFile(new URL("./icu-tokenizer.ts", import.meta.url), "utf8")) : undefined;
+      const runtime = config.cache ? [process.versions.node, process.versions.icu, process.versions.unicode] : [];
+      results.push(await processSource("icu4x", version, [segmenter, implementation, version, ...runtime], async (missing, save) => {
+        const { createIcuTokenizer } = await import("./icu-tokenizer.ts");
+        const segment = createDocumentSegmenter(createIcuTokenizer());
+        for (const { input } of createBatches(missing)) {
+          abort.signal.throwIfAborted();
+          await save(segment(input).map((result, index) => validateDocument(result, input[index])));
+        }
+      }));
       return results;
     } finally {
       process.off("SIGINT", interrupt);

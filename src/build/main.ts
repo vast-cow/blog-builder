@@ -10,6 +10,7 @@ import { combineSegmentations, writeSearchData } from "../search/build.ts";
 import { findBrowsers } from "../search/browsers.ts";
 import { cleanSearchCache, collectSegmentations } from "../search/segmentation.ts";
 import type { DisplayDocument } from "../search/types.ts";
+import { searchKinds } from "../search/types.ts";
 import { rss, sitemap } from "../templates/feeds.ts";
 import { articlePage, articlesPage, notFoundPage, publicPath } from "../templates/pages.ts";
 import { articleFilename, articleUrl, listFilename, loadPosts, pageSize } from "./posts.ts";
@@ -22,14 +23,25 @@ const base = siteBase();
 
 async function writeAssets(directory: string) {
   const assets = join(directory, "assets");
-  await mkdir(assets, { recursive: true });
+  const icu = join(assets, "icu");
+  const icuSource = fileURLToPath(new URL("../", import.meta.resolve("icu")));
+  await mkdir(icu, { recursive: true });
+  const target = ["chrome120", "firefox121", "safari17"];
   await Promise.all([
     copyFile(join(root, "src/styles/site.css"), join(assets, "site.css")),
     build({
       absWorkingDir: root, entryPoints: { site: "src/client/site.ts", "search-worker": "src/client/search-worker.ts" },
-      bundle: true, format: "esm", platform: "browser", target: ["chrome120", "firefox121", "safari17"],
+      bundle: true, format: "esm", platform: "browser", target,
       outdir: assets, splitting: true, minify: true, logLevel: "warning", chunkNames: "[name]-[hash]",
     }),
+    // Keep ICU4X in its own entry so failed module loads can be retried independently.
+    build({
+      absWorkingDir: root, entryPoints: ["src/search/icu-tokenizer.ts"],
+      bundle: true, format: "esm", platform: "browser", target, external: ["fs"],
+      outfile: join(icu, "tokenize.js"), minify: true, logLevel: "warning",
+    }),
+    copyFile(join(icuSource, "icu_capi.wasm"), join(icu, "icu_capi.wasm")),
+    copyFile(join(icuSource, "LICENSE"), join(icu, "LICENSE.txt")),
   ]);
 }
 
@@ -122,7 +134,8 @@ try {
   if (search.cache) await cleanSearchCache(searchCache, posts.map(({ id }) => id));
   const kib = (sizes: { size: number }[]) => (sizes.reduce((sum, shard) => sum + shard.size, 0) / 1024).toFixed(1);
   console.log(`Built ${posts.length} articles and ${pages} list pages in ${((performance.now() - start) / 1000).toFixed(2)} s.`);
-  console.log(`Search shards (gzip): ${manifest.text.length} text, ${kib(manifest.text)} KiB; ${manifest.code.length} code, ${kib(manifest.code)} KiB.`);
+  const sizes = searchKinds.map((kind) => `${manifest[kind].length} ${kind}, ${kib(manifest[kind])} KiB`);
+  console.log(`Search shards (gzip): ${sizes.join("; ")}.`);
 } finally {
   await lock.close();
   await rm(lockPath, { force: true });

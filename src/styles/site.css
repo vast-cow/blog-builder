@@ -228,8 +228,10 @@ dialog::backdrop { background: #0008; }
 .search-options { margin-block: .8rem; font-size: .9rem; }
 .search-options label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
 .search-options select { max-width: 100%; }
-#search-limited, #search-unavailable, #search-status { color: var(--muted); font-size: .9rem; }
+#search-unavailable, #search-status, #search-page-count { color: var(--muted); font-size: .9rem; }
 #search-status { min-height: 1lh; }
+#search-pagination { margin-block: .4rem .65rem; }
+#search-pagination button[aria-disabled="true"] { opacity: .55; cursor: default; }
 .search-results li { border-top: 1px solid var(--line); padding: .65rem 0; }
 .search-results a { font-weight: 650; overflow-wrap: anywhere; }
 .search-results mark { background: var(--mark-background); color: var(--mark-text); }
