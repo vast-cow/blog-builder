@@ -10,6 +10,6 @@ export interface WorkerRequest {
 }
 
 export type WorkerResponse =
-  | { ready: true }
+  | { ready: true; fullText: boolean }
   | { id: number; hits: SearchHit[] }
   | { id: number; error: string };

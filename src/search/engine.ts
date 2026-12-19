@@ -1,20 +1,19 @@
 import MiniSearch from "minisearch";
 import type { Options } from "minisearch";
-import type { SearchKind, SearchManifest, SearchShard } from "./types.ts";
-
-export const textFields = ["title", "headings", "description", "body"] as const;
-export const codeFields = ["code"] as const;
-type SearchField = typeof textFields[number] | typeof codeFields[number];
+import { codeFields, textFields } from "./types.ts";
+import type { SearchField, SearchKind, SearchManifest, SearchShard } from "./types.ts";
 
 const weights: Record<SearchField, number> = { title: 10, headings: 5, description: 3, body: 1, code: 0.5 };
 export const fieldsFor = (kind: SearchKind) => kind === "text" ? textFields : codeFields;
-export interface IndexedDocument extends Partial<Record<SearchField, string>> { id: string }
+export interface IndexedDocument extends Partial<Record<SearchField, string[]>> { id: string }
 
 export function miniSearchOptions(kind: SearchKind): Options<IndexedDocument> {
   return {
     fields: [...fieldsFor(kind)],
-    tokenize: (tokens) => tokens ? tokens.split(" ") : [],
+    stringifyField: (tokens) => JSON.stringify(tokens),
+    tokenize: (tokens) => JSON.parse(tokens),
     processTerm: (term) => term,
+    searchOptions: { tokenize: (term) => [term] },
   };
 }
 

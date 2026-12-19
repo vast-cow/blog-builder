@@ -1,12 +1,12 @@
 import { build } from "esbuild";
-import type { Plugin } from "esbuild";
 import { copyFile, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { siteBase } from "../../site.config.ts";
+import { search, siteBase } from "../../site.config.ts";
 import { parseArticle, renderArticle } from "../markdown/markdown.ts";
 import { createRenderers } from "../markdown/renderers.ts";
-import { writeSearchData } from "../search/build.ts";
+import { combineSegmentations, writeSearchData } from "../search/build.ts";
+import { collectSegmentations } from "../search/segmentation.ts";
 import type { DisplayDocument } from "../search/types.ts";
 import { rss, sitemap } from "../templates/feeds.ts";
 import { articlePage, articlesPage, notFoundPage, publicPath } from "../templates/pages.ts";
@@ -17,37 +17,15 @@ const output = join(root, "dist");
 const cache = join(root, ".cache");
 const base = siteBase();
 
-const browserWasm: Plugin = {
-  name: "browser-icu-wasm",
-  setup(builder) {
-    builder.onLoad({ filter: /[\\/]icu[\\/]lib[\\/]diplomat-wasm\.mjs$/ }, async ({ path }) => {
-      const code = await readFile(path, "utf8");
-      const original = "await WebAssembly.instantiateStreaming(fetch(cfg['wasm_path']), imports)";
-      if (!code.includes(original)) throw new Error("The ICU4X WASM loader has changed");
-      const browser = `await fetch(cfg['wasm_path']).then(async (response) => {
-        if (!response.ok) throw new Error("Could not load ICU4X WASM: " + response.status);
-        return response.headers.get("content-type")?.split(";")[0] === "application/wasm"
-          ? WebAssembly.instantiateStreaming(response, imports)
-          : WebAssembly.instantiate(await response.arrayBuffer(), imports);
-      })`;
-      return { contents: code.replace(original, browser), loader: "js", resolveDir: dirname(path) };
-    });
-  },
-};
-
 async function writeAssets(directory: string) {
   const assets = join(directory, "assets");
   await mkdir(assets, { recursive: true });
-  const icuRoot = dirname(dirname(fileURLToPath(import.meta.resolve("icu"))));
   await Promise.all([
     copyFile(join(root, "src/styles/site.css"), join(assets, "site.css")),
-    copyFile(join(icuRoot, "icu_capi.wasm"), join(assets, "icu_capi.wasm")),
-    copyFile(join(icuRoot, "LICENSE"), join(assets, "icu-LICENSE.txt")),
     build({
       absWorkingDir: root, entryPoints: { site: "src/client/site.ts", "search-worker": "src/client/search-worker.ts" },
       bundle: true, format: "esm", platform: "browser", target: ["chrome120", "firefox121", "safari17"],
-      outdir: assets, splitting: true, minify: true, logLevel: "warning", plugins: [browserWasm],
-      chunkNames: "[name]-[hash]", external: ["fs"],
+      outdir: assets, splitting: true, minify: true, logLevel: "warning", chunkNames: "[name]-[hash]",
     }),
   ]);
 }
@@ -84,6 +62,11 @@ try {
   const staging = join(work, "site");
   await mkdir(staging);
   const articles = posts.map((post) => parseArticle(post));
+  const segmented = combineSegmentations(await collectSegmentations(articles.map(({ search }) => search), search, {
+    cacheDirectory: join(cache, "search"),
+    workDirectory: work,
+    refresh: process.argv.slice(2).includes("--refresh-search-cache"),
+  }));
   const display: DisplayDocument[] = articles.map(({ post, title }) => ({
     id: post.id, title, description: post.description,
     published: post.published.toISOString(), url: publicPath(base, articleUrl(post.id)),
@@ -114,7 +97,7 @@ try {
     save("sitemap.xml", sitemap(base, articles, pages)),
   ]);
 
-  const manifest = await writeSearchData(join(staging, "search"), articles.map(({ search }) => search), display);
+  const manifest = await writeSearchData(join(staging, "search"), segmented, display);
   await publish(staging, work);
   const kib = (sizes: { size: number }[]) => (sizes.reduce((sum, shard) => sum + shard.size, 0) / 1024).toFixed(1);
   console.log(`Built ${posts.length} articles and ${pages} list pages in ${((performance.now() - start) / 1000).toFixed(2)} s.`);

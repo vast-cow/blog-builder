@@ -4,37 +4,34 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { createIndex, fieldsFor } from "./engine.ts";
 import type { IndexedDocument } from "./engine.ts";
-import { createIntlTokenizer } from "./tokenize.ts";
-import { createIcuTokenizer } from "./tokenize-icu.ts";
-import type { DisplayDocument, SearchDocument, SearchKind, SearchManifest, SearchShard } from "./types.ts";
+import { searchFields } from "./types.ts";
+import type { DisplayDocument, SearchKind, SearchManifest, SearchShard, SegmentedDocument } from "./types.ts";
 
 const targetSize = 64 * 1024;
-const tokenizeIntl = createIntlTokenizer();
-const tokenizeIcu = createIcuTokenizer();
 type Field = ReturnType<typeof fieldsFor>[number];
 type Posting = { id: string; field: Field; count: number };
 
-function countTokens(tokens: string[]) {
-  const counts = new Map<string, number>();
-  for (const term of tokens) counts.set(term, (counts.get(term) ?? 0) + 1);
-  return counts;
+export function combineSegmentations(batches: readonly SegmentedDocument[][]): SegmentedDocument[] {
+  return (batches[0] ?? []).map(({ id }, index) => {
+    const combined = { id } as SegmentedDocument;
+    for (const field of searchFields) {
+      const counts = new Map<string, number>();
+      for (const batch of batches) {
+        for (const [term, count] of batch[index][field]) {
+          counts.set(term, Math.max(counts.get(term) ?? 0, count));
+        }
+      }
+      combined[field] = [...counts];
+    }
+    return combined;
+  });
 }
 
-function mergedTokenCounts(text: string) {
-  const counts = countTokens(tokenizeIntl(text, true));
-  for (const [term, count] of countTokens(tokenizeIcu(text, true))) {
-    counts.set(term, Math.max(counts.get(term) ?? 0, count));
-  }
-  return counts;
-}
-
-const repeatToken = (term: string, count: number) => (term + " ").repeat(count).trimEnd();
-
-function vocabularyFor(documents: readonly SearchDocument[], kind: SearchKind): Map<string, Posting[]> {
+function vocabularyFor(documents: readonly SegmentedDocument[], kind: SearchKind): Map<string, Posting[]> {
   const vocabulary = new Map<string, Posting[]>();
   for (const document of documents) {
     for (const field of fieldsFor(kind)) {
-      for (const [term, count] of mergedTokenCounts(document[field])) {
+      for (const [term, count] of document[field]) {
         const posting = { id: document.id, field, count };
         const entries = vocabulary.get(term);
         if (entries) entries.push(posting);
@@ -54,25 +51,24 @@ function serializeSlice(kind: SearchKind, range: string[], vocabulary: Map<strin
         document = { id };
         documents.set(id, document);
       }
-      const tokens = repeatToken(term, count);
-      document[field] = document[field] ? `${document[field]} ${tokens}` : tokens;
+      const tokens = document[field] ??= [];
+      for (let occurrence = 0; occurrence < count; occurrence++) tokens.push(term);
     }
   }
   return JSON.stringify(createIndex(kind, documents.values()));
 }
 
-export function createUnsplitIndex(documents: readonly SearchDocument[], kind: SearchKind) {
+export function createUnsplitIndex(documents: readonly SegmentedDocument[], kind: SearchKind) {
   return createIndex(kind, documents.map((document) => {
     const indexed: IndexedDocument = { id: document.id };
     for (const field of fieldsFor(kind)) {
-      indexed[field] = [...mergedTokenCounts(document[field])]
-        .map(([term, count]) => repeatToken(term, count)).join(" ");
+      indexed[field] = document[field].flatMap(([term, count]) => Array<string>(count).fill(term));
     }
     return indexed;
   }));
 }
 
-export function splitIndex(documents: readonly SearchDocument[], kind: SearchKind, target = targetSize) {
+export function splitIndex(documents: readonly SegmentedDocument[], kind: SearchKind, target = targetSize) {
   if (!Number.isFinite(target) || target <= 0) throw new Error("Expected a positive shard size target");
   const vocabulary = vocabularyFor(documents, kind);
   const terms = [...vocabulary.keys()].sort();
@@ -120,7 +116,7 @@ function hashedName(stem: string, json: string): string {
   return `${stem}-${createHash("sha256").update(json).digest("hex").slice(0, 16)}.json`;
 }
 
-export async function writeSearchData(directory: string, documents: SearchDocument[], display: DisplayDocument[]) {
+export async function writeSearchData(directory: string, documents: SegmentedDocument[], display: DisplayDocument[]) {
   await mkdir(directory, { recursive: true });
   const json = JSON.stringify(display);
   const manifest: SearchManifest = { version: 1, documents: hashedName("documents", json), text: [], code: [] };

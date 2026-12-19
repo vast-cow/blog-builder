@@ -23,6 +23,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   const order = dialog.querySelector<HTMLSelectElement>("#search-order")!;
   const list = dialog.querySelector<HTMLOListElement>("#search-results")!;
   const status = dialog.querySelector<HTMLElement>("#search-status")!;
+  const limited = dialog.querySelector<HTMLElement>("#search-limited")!;
   const retry = dialog.querySelector<HTMLButtonElement>("#search-retry")!;
   const manifestUrl = new URL(dialog.dataset.manifest!, location.href);
   const base = new URL(".", manifestUrl).href;
@@ -32,6 +33,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   let loading: Promise<void> | undefined;
   let worker: Worker | undefined;
   let workerReady = false;
+  let fullText = typeof globalThis.Intl?.Segmenter === "function" && typeof Worker === "function";
   let pendingRequest: WorkerRequest | undefined;
   let requestId = 0;
   let timer: ReturnType<typeof setTimeout>;
@@ -41,6 +43,8 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   let selectedOrder = readOrder();
   let results: { titles: DisplayDocument[]; hits: SearchHit[] } | undefined;
   order.value = selectedOrder;
+  code.disabled = !fullText;
+  limited.hidden = fullText;
 
   function setStatus(label?: Label) {
     statusLabel = label;
@@ -97,6 +101,15 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       if (activeWorker !== worker) return;
       const response = event.data;
       if ("ready" in response) {
+        if (!response.fullText) {
+          fullText = false;
+          code.checked = false;
+          code.disabled = true;
+          limited.hidden = false;
+          resetWorker();
+          if (dialog.open) handleInput();
+          return;
+        }
         workerReady = true;
         if (pendingRequest?.id === requestId && !composing && dialog.open) activeWorker.postMessage(pendingRequest);
         return;
@@ -134,6 +147,10 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     const titles = findTitleMatches(documents, raw);
     results = { titles, hits: [] };
     display(titles);
+    if (!fullText) {
+      setStatus(titles.length ? undefined : "noResults");
+      return;
+    }
     setStatus(titles.length ? "titleMatches" : "searching");
     timer = setTimeout(() => {
       try {

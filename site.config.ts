@@ -4,6 +4,23 @@ export const site = {
   previewUrl: "http://localhost:4173/",
 };
 
+export const search: {
+  browsers: Record<"chrome" | "chromium" | "firefox" | "webkitgtk", boolean | string>;
+  concurrency: number;
+  timeout: number;
+  cache: boolean;
+} = {
+  browsers: {
+    chrome: true,
+    chromium: true,
+    firefox: true,
+    webkitgtk: true,
+  },
+  concurrency: 4,
+  timeout: 30_000,
+  cache: true,
+};
+
 export function siteBase(config = site): URL {
   const url = new URL(config.publicUrl || config.previewUrl);
   if (!["http:", "https:"].includes(url.protocol) || url.search || url.hash ||

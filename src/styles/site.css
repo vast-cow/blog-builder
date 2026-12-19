@@ -135,7 +135,8 @@ dialog::backdrop { background: #0008; }
 .search-options { margin-block: .8rem; font-size: .9rem; }
 .search-options label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
 .search-options select { max-width: 100%; }
-#search-status { min-height: 1lh; color: var(--muted); font-size: .9rem; }
+#search-limited, #search-status { color: var(--muted); font-size: .9rem; }
+#search-status { min-height: 1lh; }
 .search-results li { border-top: 1px solid var(--line); padding: .65rem 0; }
 .search-results a { font-weight: 650; overflow-wrap: anywhere; }
 .diagram-dialog { width: min(75rem, calc(100% - 1.25rem)); }

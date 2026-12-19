@@ -1,21 +1,16 @@
 import { restoreIndex, searchShards } from "../search/engine.ts";
 import { createIntlTokenizer } from "../search/tokenize.ts";
-import type { Tokenizer } from "../search/tokenize.ts";
 import type { SearchKind, SearchShard } from "../search/types.ts";
 import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
 
 const indexes = new Map<string, Promise<ReturnType<typeof restoreIndex>>>();
-let tokenizer: Promise<Tokenizer> | undefined;
-
-async function initializeTokenizer() {
+const tokenize = (() => {
   try {
-    if (typeof globalThis.Intl?.Segmenter === "function") return createIntlTokenizer();
+    return createIntlTokenizer();
   } catch {
-    // An available constructor can still fail to initialize.
+    return undefined;
   }
-  const { createIcuTokenizer } = await import("../search/tokenize-icu.ts");
-  return createIcuTokenizer();
-}
+})();
 
 function load(base: string, kind: SearchKind, shard: SearchShard) {
   const url = new URL(shard.file, base).href;
@@ -36,9 +31,9 @@ function load(base: string, kind: SearchKind, shard: SearchShard) {
 
 self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
   const { id, query, includeCode, base, manifest } = event.data;
+  if (!tokenize) return;
   let response: WorkerResponse;
   try {
-    const tokenize = await (tokenizer ??= initializeTokenizer());
     const terms = tokenize(query);
     const hits = await searchShards(manifest, (kind, shard) => load(base, kind, shard), terms, includeCode);
     response = { id, hits };
@@ -48,4 +43,4 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
   self.postMessage(response);
 });
 
-self.postMessage({ ready: true } satisfies WorkerResponse);
+self.postMessage({ ready: true, fullText: Boolean(tokenize) } satisfies WorkerResponse);

@@ -7,6 +7,14 @@ export interface SearchDocument {
   code: string;
 }
 
+export const textFields = ["title", "headings", "description", "body"] as const;
+export const codeFields = ["code"] as const;
+export const searchFields = [...textFields, ...codeFields] as const;
+export type SearchField = typeof searchFields[number];
+
+export type TokenCount = [token: string, count: number];
+export type SegmentedDocument = { id: string } & Record<SearchField, TokenCount[]>;
+
 export interface DisplayDocument {
   id: string;
   title: string;

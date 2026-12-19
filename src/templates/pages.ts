@@ -22,6 +22,10 @@ function searchDialog(base: URL) {
     <label><input id="search-code" type="checkbox"> ${label("includeCode")}</label>
     <label>${label("sortOrder")} <select id="search-order">${orders}</select></label>
   </div>
+  <div id="search-limited" role="status" hidden>
+    <div lang="en">This browser supports title search only.</div>
+    <div lang="ja">このブラウザーではタイトル検索のみ利用できます。</div>
+  </div>
   <div id="search-status" role="status" aria-live="polite"></div>
   <button type="button" id="search-retry" data-i18n="retry" hidden>Retry</button>
   <ol id="search-results" class="search-results"></ol>

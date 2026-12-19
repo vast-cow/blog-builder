@@ -6,23 +6,21 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
-import { siteBase } from "../site.config.ts";
+import { search, siteBase } from "../site.config.ts";
 import { articleFilename, articleUrl, assertUniqueOutputs, listFilename, loadPosts, pageSize, parsePost } from "../src/build/posts.ts";
 import type { Post } from "../src/build/posts.ts";
 import { parseArticle, renderArticle, walk } from "../src/markdown/markdown.ts";
 import { createRenderers } from "../src/markdown/renderers.ts";
-import { createUnsplitIndex, splitIndex } from "../src/search/build.ts";
+import { combineSegmentations, createUnsplitIndex, splitIndex } from "../src/search/build.ts";
 import { restoreIndex, searchIndexes, searchShards } from "../src/search/engine.ts";
-import { createIntlTokenizer } from "../src/search/tokenize.ts";
-import { createIcuTokenizer } from "../src/search/tokenize-icu.ts";
-import type { DisplayDocument, SearchDocument, SearchManifest } from "../src/search/types.ts";
+import { collectSegmentations } from "../src/search/segmentation.ts";
+import type { DisplayDocument, SearchManifest, SegmentedDocument } from "../src/search/types.ts";
 import { articlePage, publicPath } from "../src/templates/pages.ts";
+import { findTitleMatches, orderSearchResults } from "../src/client/search-results.ts";
+import { checkBrowserSearch } from "./browser-search.ts";
 
-const tokenize = createIntlTokenizer();
-const tokenizeIcu = createIcuTokenizer();
-
-function searchDocument(id: string, fields: Partial<SearchDocument>): SearchDocument {
-  return { id, title: "", headings: "", description: "", body: "", code: "", ...fields };
+function searchDocument(id: string, fields: Partial<SegmentedDocument>): SegmentedDocument {
+  return { id, title: [], headings: [], description: [], body: [], code: [], ...fields };
 }
 
 function sample(body = "", filename = "sample.md", date = "2026-04-13T12:15:00", extra = ""): Post {
@@ -125,39 +123,31 @@ $$z^2$$
   }
 });
 
-test("both segmenters handle mixed text and preserve technical terms", () => {
-  for (const segment of [tokenize, tokenizeIcu]) {
-    assert.deepEqual(segment("ＤＮＳ 構築、Ｌｉｎｕｘ。"), ["dns", "構築", "linux"]);
-    assert.deepEqual(segment("C++ --import .gitignore /etc/hosts systemd-resolved"), [
-      "c++", "--import", ".gitignore", "/etc/hosts", "systemd-resolved",
-    ]);
-    assert.deepEqual(segment("systemd-resolved", true), ["systemd-resolved", "systemd", "resolved"]);
-    assert.deepEqual(segment("日本語abc漢字"), ["日本語", "abc", "漢字"]);
-    assert.deepEqual(segment("++ $@"), []);
-  }
-});
-
-test("both index layouts retain the maximum token count across the two segmenters per field", () => {
-  const title = "すもももももももものうち も DNS ＤＮＳ";
-  assert.notDeepEqual(tokenize(title), tokenizeIcu(title));
-  const documents = [searchDocument("a", { title, body: "DNS" })];
+test("both index layouts retain the union of four batches and maximum counts per article and field", () => {
+  const documents = combineSegmentations([
+    [searchDocument("a", { title: [["alpha", 2]], body: [["alpha", 1]] })],
+    [searchDocument("a", { title: [["alpha", 1], ["beta", 3]] })],
+    [searchDocument("a", { title: [["gamma", 1]], body: [["alpha", 4]] })],
+    [searchDocument("a", { title: [["delta", 1], ["beta", 2]] })],
+  ]);
   const unsplit = createUnsplitIndex(documents, "text").toJSON();
   const split = splitIndex(documents, "text", 200).map(({ json }) => restoreIndex("text", json).toJSON());
   assert.ok(split.length > 1);
   for (const indexes of [[unsplit], split]) {
     const postings = new Map(indexes.flatMap(({ index }) => index));
-    assert.deepEqual(postings.get("dns"), { 0: { 0: 2 }, 3: { 0: 1 } });
-    assert.deepEqual(postings.get("も"), { 0: { 0: 6 } });
-    assert.deepEqual(postings.get("もも"), { 0: { 0: 3 } });
+    assert.deepEqual(postings.get("alpha"), { 0: { 0: 2 }, 3: { 0: 4 } });
+    assert.deepEqual(postings.get("beta"), { 0: { 0: 3 } });
+    assert.deepEqual(postings.get("gamma"), { 0: { 0: 1 } });
+    assert.deepEqual(postings.get("delta"), { 0: { 0: 1 } });
   }
 });
 
 test("split search preserves ranking, cross-index AND, and code opt-in", async () => {
   const documents = [
-    searchDocument("a", { title: "WSL", body: "DNS systemd-resolved", code: "--import" }),
-    searchDocument("b", { title: "WSL2", body: "DNS 構築" }),
-    searchDocument("c", { headings: "WSL", body: "C++ 日本語" }),
-    searchDocument("d", { title: "DNS", body: "DNS 構成", code: "--import" }),
+    searchDocument("a", { title: [["wsl", 1]], body: [["dns", 1], ["systemd", 1], ["resolved", 1]], code: [["import", 1]] }),
+    searchDocument("b", { title: [["wsl2", 1]], body: [["dns", 1], ["構築", 1]] }),
+    searchDocument("c", { headings: [["wsl", 1]], body: [["c", 1], ["日本語", 1]] }),
+    searchDocument("d", { title: [["dns", 1]], body: [["dns", 1], ["構成", 1]], code: [["import", 1]] }),
   ];
   const text = splitIndex(documents, "text", 180);
   const code = splitIndex(documents, "code", 180);
@@ -165,32 +155,32 @@ test("split search preserves ranking, cross-index AND, and code opt-in", async (
   const manifest: SearchManifest = { version: 1, documents: "", text: text.map(({ shard }) => shard), code: code.map(({ shard }) => shard) };
   const index = new Map([...text, ...code].map(({ shard, json }) => [shard.file, json]));
   const loaded: string[] = [];
-  const withShards = (query: string, includeCode: boolean) =>
+  const withShards = (terms: string[], includeCode: boolean) =>
     searchShards(manifest, async (kind, shard) => {
       loaded.push(kind);
       return restoreIndex(kind, index.get(shard.file)!);
-    }, tokenize(query), includeCode);
+    }, terms, includeCode);
 
-  assert.deepEqual(await withShards("WSL --import", false), []);
+  assert.deepEqual(await withShards(["wsl", "import"], false), []);
   assert.ok(!loaded.includes("code"));
-  assert.deepEqual(await withShards("WSL --import", true), [{ id: "a", score: 21 }]);
+  assert.deepEqual(await withShards(["wsl", "import"], true), [{ id: "a", score: 21 }]);
   assert.ok(loaded.includes("code"));
-  assert.deepEqual(new Map((await withShards("DNS 構", false)).map(({ id, score }) => [id, score])),
+  assert.deepEqual(new Map((await withShards(["dns", "構"], false)).map(({ id, score }) => [id, score])),
     new Map([["b", 3], ["d", 21]]));
   const unsplitText = createUnsplitIndex(documents, "text");
   const unsplitCode = createUnsplitIndex(documents, "code");
-  for (const query of ["dns", "DNS 構築", "C++", "DNS --import", "systemd", "systemd-resolved", "ws"]) {
+  for (const terms of [["dns"], ["dns", "構築"], ["c"], ["dns", "import"], ["systemd"], ["systemd", "resolved"], ["ws"]]) {
     for (const includeCode of [true, false]) {
-      const actual = await withShards(query, includeCode);
-      const expected = await searchIndexes(tokenize(query), includeCode, async (_, __, useCode) =>
+      const actual = await withShards(terms, includeCode);
+      const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
         useCode ? [unsplitText, unsplitCode] : [unsplitText]);
       const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
-      assert.deepEqual(actual.sort(byId), expected.sort(byId), query);
+      assert.deepEqual(actual.sort(byId), expected.sort(byId), terms.join(" "));
     }
   }
 });
 
-test("the corpus builds with stable sources, native SVG and equivalent search shards", { timeout: 120_000 }, async () => {
+test("the corpus builds with stable sources, native SVG and equivalent browser search rankings", { timeout: 150_000 }, async () => {
   const posts = await loadPosts("posts");
   const base = siteBase();
   const pages = Math.ceil(posts.length / pageSize);
@@ -234,7 +224,9 @@ test("the corpus builds with stable sources, native SVG and equivalent search sh
   assert.deepEqual(display.map(({ id, url }) => ({ id, url })), posts.map(({ id }, index) => ({ id, url: urls[index] })));
   assert.ok(display.every((document) => !("language" in document)));
   const searchDocs = posts.map((post) => parseArticle(post, () => {}).search);
-  const unsplit = { text: createUnsplitIndex(searchDocs, "text"), code: createUnsplitIndex(searchDocs, "code") };
+  const workDirectory = await mkdtemp(join(tmpdir(), "blog-search-test-"));
+  const assets = await readdir("dist/assets");
+  assert.ok(!assets.some((file) => /icu|\.wasm$/i.test(file)));
   const shards = new Map();
   for (const kind of ["text", "code"] as const) {
     for (const [i, shard] of manifest[kind].entries()) {
@@ -246,20 +238,30 @@ test("the corpus builds with stable sources, native SVG and equivalent search sh
       shards.set(shard.file, restoreIndex(kind, json));
     }
   }
-  for (const query of ["Linux", "DNS 構築", "systemd 構", "C++", "WSL --import", ".gitignore", "/etc/hosts",
-    "systemd-resolved", "bash apt", "Python スクリプト", "構"]) {
-    for (const segment of [tokenize, tokenizeIcu]) {
-      for (const includeCode of [true, false]) {
-        const terms = segment(query);
+  try {
+    const mixed = "ＤＮＳ Ｌｉｎｕｘ C++ .gitignore /etc/hosts --import example.com 1,234.5 日本語 ÉCOLE Σ ++ もも";
+    const sample = { id: "segmentation-example", title: mixed, description: "", headings: "", body: "", code: "" };
+    const batches = await collectSegmentations([...searchDocs, sample], { ...search, cache: false }, {
+      cacheDirectory: join(workDirectory, "cache"), workDirectory,
+    });
+    const combined = combineSegmentations(batches.map((batch) => batch.slice(0, -1)));
+    const unsplit = { text: createUnsplitIndex(combined, "text"), code: createUnsplitIndex(combined, "code") };
+    const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+    for (const [index, browser] of (await checkBrowserSearch(search, base, workDirectory, mixed)).entries()) {
+      assert.deepEqual(batches[index].at(-1)?.title, browser.sample, browser.name);
+      for (const { query, terms, includeCode, order, urls: observed } of browser.searches) {
         const actual = await searchShards(manifest, async (_, shard) => shards.get(shard.file), terms, includeCode);
         const expected = await searchIndexes(terms, includeCode, async (_, __, useCode) =>
           useCode ? [unsplit.text, unsplit.code] : [unsplit.text]);
-        const order = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
-        assert.deepEqual(actual.sort(order), expected.sort(order), query);
-        if (["Linux", "DNS 構築", "systemd 構", "C++"].includes(query)) {
-          assert.ok(actual.length > 0, query);
-        }
+        assert.deepEqual(actual.sort(byId), expected.sort(byId), `${browser.name}: ${query}`);
+        const titles = findTitleMatches(display, query);
+        const expectedUrls = orderSearchResults(display, titles, expected, order).map(({ url }) => url);
+        assert.deepEqual(observed, expectedUrls, `${browser.name}: ${query}, ${order}`);
       }
+      assert.deepEqual(browser.fallback.urls, findTitleMatches(display, browser.fallback.query).map(({ url }) => url));
+      assert.ok(!browser.fallback.loadedFullText, browser.name);
     }
+  } finally {
+    await rm(workDirectory, { recursive: true, force: true });
   }
 });
