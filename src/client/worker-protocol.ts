@@ -11,5 +11,5 @@ export interface WorkerRequest {
 
 export type WorkerResponse =
   | { ready: true; fullText: boolean }
-  | { id: number; hits: SearchHit[] }
+  | { id: number; hits: SearchHit[]; terms: string[] }
   | { id: number; error: string };

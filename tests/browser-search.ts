@@ -57,6 +57,7 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
       input, links, status, code, query, launch, order, language: get<HTMLSelectElement>("#ui-language"),
       notice: get("#search-limited"), unavailable: get("#search-unavailable"),
       retry: get<HTMLButtonElement>("#search-retry"), dialog: get<HTMLDialogElement>("#search-dialog"),
+      marks: (selector = "") => [...doc.querySelectorAll(`#search-results ${selector} mark`)].map((mark) => mark.textContent),
     };
   }
 
@@ -90,12 +91,25 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
   await waitFor(() => live.status.dataset.state === "complete", "code included");
   expectStatus("complete", "1 article found");
   if (live.links().length !== 1) throw new Error("The result count disagrees with code search.");
+  if (live.marks().length) throw new Error("A code-only match highlighted visible text.");
   live.language.value = "ja";
   live.language.dispatchEvent(new Event("change"));
   expectStatus("complete", "1件の記事が見つかりました");
   live.language.value = "en";
   live.language.dispatchEvent(new Event("change"));
   expectStatus("complete", "1 article found");
+  live.input("Ｌｉｎｕｘ　ＤＮＳ", false, "title-first");
+  expectStatus("searching", "1 title match · Searching full text…");
+  if (live.marks("a").join(" ") !== "Linux DNS" || live.marks("p").join(" ") !== "Linux") {
+    throw new Error("The provisional highlights did not preserve title and description text.");
+  }
+  await waitFor(() => live.status.dataset.state === "complete", "normalized highlights");
+  live.input("Linux-DNS", false, "title-first");
+  if (live.marks().length) throw new Error("Worker tokens appeared before full-text search.");
+  await waitFor(() => live.status.dataset.state === "complete", "segmented highlights");
+  if (!live.marks("a").includes("DNS") || !live.marks("p").includes("Linux") || live.marks("mark").length) {
+    throw new Error("Worker tokens did not highlight the title and description cleanly.");
+  }
 
   const searches: SearchObservation[] = [];
   for (const order of ["full-text-first", "title-first", "relevance"] as const) {
@@ -135,6 +149,34 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     throw new Error("Title-only search did not disable code or show the bilingual notice.");
   }
   if (!limited.retry.hidden) throw new Error("Unsupported-browser search offered a retry.");
+
+  const staleFrame = document.createElement("iframe");
+  staleFrame.src = "./stale/";
+  const staleLoaded = new Promise<void>((resolve) => staleFrame.addEventListener("load", () => resolve(), { once: true }));
+  document.body.append(staleFrame);
+  await staleLoaded;
+  const stale = await open(staleFrame);
+  const pendingId = () => Number(staleFrame.contentDocument!.documentElement.dataset.pendingId);
+  const respond = (data: object) => staleFrame.contentWindow!.dispatchEvent(new CustomEvent("worker-response", { detail: data }));
+  for (const obsolete of [{ hits: [{ id: "cpp-example", score: 100 }], terms: ["mDNS"] }, { error: "Obsolete failure" }]) {
+    const previous = pendingId();
+    stale.input("++", false, "title-first");
+    await waitFor(() => pendingId() > (previous || 0), "obsolete request");
+    const id = pendingId();
+    stale.input("DNS", false, "title-first");
+    respond({ id, ...obsolete });
+    if (stale.status.dataset.state !== "searching" || stale.links().length !== 2 ||
+        !stale.retry.hidden || stale.marks().includes("mDNS")) {
+      throw new Error("An outdated Worker response replaced the current count or highlights.");
+    }
+    await waitFor(() => pendingId() > id, "current request");
+    respond({ id: pendingId(), hits: [], terms: ["dns"] });
+    await waitFor(() => stale.status.dataset.state === "complete", "current result");
+    if (stale.status.textContent !== "2 articles found" || !stale.unavailable.hidden) {
+      throw new Error("The current Worker response did not survive the obsolete request.");
+    }
+  }
+  staleFrame.remove();
 
   const recovery: BrowserObservation["recovery"] = [];
   for (const mode of ["creation", "runtime", "startup-timeout", "response-timeout", "fetch", "unsupported", "manifest", "documents"]) {
@@ -231,13 +273,18 @@ function setUpWorkerFailure(mode: string) {
     }
     if (mode === "creation") throw new Error("Cannot create Worker");
     const worker = new EventTarget();
+    if (mode === "stale") {
+      window.addEventListener("worker-response", (event) =>
+        worker.dispatchEvent(new MessageEvent("message", { data: (event as CustomEvent).detail })));
+    }
     if (mode !== "startup-timeout") {
       setTimeout(() => worker.dispatchEvent(new MessageEvent("message", {
         data: { ready: true, fullText: mode !== "unsupported" },
       })), 0);
     }
     return Object.assign(worker, {
-      postMessage() {
+      postMessage({ id }: { id: number }) {
+        state.pendingId = String(id);
         if (mode === "runtime") setTimeout(() => worker.dispatchEvent(new ErrorEvent("error")), 0);
       },
       terminate() { state.workerTerminated = "true"; },
@@ -294,7 +341,7 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
           else processResult(observation);
           return;
         }
-        const mode = /^\/(live|limited|creation|runtime|startup-timeout|response-timeout|fetch|unsupported|manifest|documents)\/(?:(assets|search)\/([\w.-]+))?$/
+        const mode = /^\/(live|limited|stale|creation|runtime|startup-timeout|response-timeout|fetch|unsupported|manifest|documents)\/(?:(assets|search)\/([\w.-]+))?$/
           .exec(request.url ?? "");
         if (mode) {
           const [, name, directory, file] = mode;

@@ -30,7 +30,7 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
   try {
     const terms = tokenize(query);
     const hits = await searchShards(manifest, (kind, shard) => load(base, kind, shard), terms, includeCode);
-    response = { id, hits };
+    response = { id, hits, terms };
   } catch (error) {
     response = { id, error: error instanceof Error ? error.message : String(error) };
   }

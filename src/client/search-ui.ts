@@ -1,6 +1,7 @@
 import type { SearchHit } from "../search/engine.ts";
 import type { DisplayDocument, SearchManifest } from "../search/types.ts";
 import type { Label } from "./labels.ts";
+import { appendHighlightedText, highlightTerms } from "./search-highlight.ts";
 import { findTitleMatches, orderSearchResults, searchOrderLabels } from "./search-results.ts";
 import type { SearchOrder } from "./search-results.ts";
 import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
@@ -48,7 +49,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   let searchStatus: { state: SearchState; count: number } = { state: "loading", count: 0 };
   let loadFailed = false;
   let selectedOrder = readOrder();
-  let results: { titles: DisplayDocument[]; hits: SearchHit[] } | undefined;
+  let results: { titles: DisplayDocument[]; hits: SearchHit[]; inputTerms: string[]; terms?: string[] } | undefined;
   order.value = selectedOrder;
   setFullTextState(fullTextState);
 
@@ -89,14 +90,14 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     updateRetry();
   }
 
-  function display(results: DisplayDocument[]) {
+  function display(results: DisplayDocument[], terms: readonly string[] = []) {
     list.replaceChildren(...results.map((post) => {
       const item = document.createElement("li");
       const link = document.createElement("a");
       link.href = post.url;
-      link.textContent = post.title;
+      appendHighlightedText(link, post.title, terms);
       const description = document.createElement("p");
-      description.textContent = post.description;
+      appendHighlightedText(description, post.description, terms);
       item.append(link, description);
       return item;
     }));
@@ -105,7 +106,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   function displayOrderedResults() {
     if (!results) return;
     const ordered = orderSearchResults(documents, results.titles, results.hits, selectedOrder);
-    display(ordered);
+    display(ordered, results.terms ?? results.inputTerms);
     return ordered.length;
   }
 
@@ -138,6 +139,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     setFullTextState(state);
     if (results) {
       results.hits = [];
+      results.terms = undefined;
       if (composing) setStatus("title-only", displayOrderedResults());
     }
     handleInput();
@@ -187,6 +189,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
             return;
           }
           results.hits = response.hits;
+          results.terms = highlightTerms([...results.inputTerms, ...response.terms]);
           setStatus("complete", displayOrderedResults());
         }
         sendPending();
@@ -215,8 +218,9 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       return;
     }
     const titles = findTitleMatches(documents, raw);
-    results = { titles, hits: [] };
-    display(titles);
+    const inputTerms = highlightTerms(raw.split(/\s+/));
+    results = { titles, hits: [], inputTerms };
+    display(titles, inputTerms);
     if (fullTextState !== "normal") {
       setStatus("title-only", titles.length);
       return;
