@@ -4,8 +4,9 @@ import { createServer } from "node:http";
 import { extname, join } from "node:path";
 import { findBrowsers, withBrowser } from "../src/search/browsers.ts";
 import type { SearchConfig } from "../src/search/browsers.ts";
+import { writeSearchData } from "../src/search/build.ts";
 import type { SearchOrder } from "../src/client/search-results.ts";
-import type { TokenCount } from "../src/search/types.ts";
+import type { SearchManifest, TokenCount } from "../src/search/types.ts";
 
 interface SearchObservation {
   query: string;
@@ -197,6 +198,12 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
       if (!doc.querySelector<HTMLElement>("#search-unavailable")!.hidden || attempts() !== 0) {
         throw new Error(`${mode} failure was treated as a Worker failure`);
       }
+      doc.querySelector<HTMLDialogElement>("#search-dialog")!.close();
+      await pause(50);
+      launch.click();
+      if (retry.hidden || status.textContent !== "Search could not load. Please try again.") {
+        throw new Error(`${mode} retried on reopening the dialog.`);
+      }
       retry.click();
       await waitFor(() => !!doc.querySelector("#search-results a") && retry.hidden, `${mode} recovery`);
       frame.remove();
@@ -245,6 +252,57 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
       throw new Error(`${mode} did not restore the normal search controls`);
     }
     recovery.push({ mode, query: nextQuery, titles, recovered: ui.links() });
+    frame.remove();
+  }
+  for (const mode of ["updates", "legacy", "incompatible"]) {
+    const frame = document.createElement("iframe");
+    frame.src = `./${mode}/`;
+    const loaded = new Promise<void>((resolve) => frame.addEventListener("load", () => resolve(), { once: true }));
+    document.body.append(frame);
+    await loaded;
+    const ui = await open(frame);
+    ui.input("DNS", false, "title-first");
+    await waitFor(() => !ui.retry.hidden, `${mode} index failure`);
+    const titles = ui.links().join(" ");
+    const checkOldTitles = () => {
+      if (ui.status.dataset.state !== "title-only" || ui.links().join(" ") !== titles ||
+          !ui.marks().includes("DNS") || !ui.code.disabled) {
+        throw new Error(`${mode} changed the current title results during recovery.`);
+      }
+    };
+    checkOldTitles();
+    if (mode === "updates") {
+      for (const step of ["manifest", "new metadata", "invalid metadata"]) {
+        ui.retry.click();
+        if (!ui.retry.hidden) throw new Error("Retry remained available during an update request.");
+        await waitFor(() => !ui.retry.hidden, `${step} retry failure`);
+        checkOldTitles();
+      }
+      ui.input("Linux", false, "relevance");
+    }
+    ui.retry.click();
+    ui.input("DNS", false, "title-first");
+    checkOldTitles();
+    if (mode === "incompatible") {
+      await waitFor(() => ui.status.textContent!.includes("Reload the page"), "incompatible format prompt");
+      checkOldTitles();
+      ui.language.value = "ja";
+      ui.language.dispatchEvent(new Event("change"));
+      if (!ui.status.textContent!.includes("ページを再読み込みしてください") || !ui.retry.hidden) {
+        throw new Error("The incompatible format did not offer a localized reload prompt.");
+      }
+    } else {
+      await waitFor(() => ui.status.dataset.state === "complete", `${mode} updated results`);
+      if (ui.links().join(" ") !== "/new-title.html /new-body.html" ||
+          ui.status.textContent !== "2 articles found" || ui.code.disabled || !ui.retry.hidden) {
+        throw new Error(`${mode} did not switch to the updated metadata and index together.`);
+      }
+    }
+    ui.dialog.close();
+    await pause(50);
+    ui.launch.click();
+    await waitFor(() => mode === "incompatible" ? ui.status.textContent!.includes("ページを再読み込みしてください")
+      : ui.status.dataset.state === "complete", `${mode} reopened results`);
     frame.remove();
   }
   return { sample: [...counts], searches, recovery, fallback: { query, urls: limited.links() } };
@@ -302,11 +360,22 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
     .replaceAll(`"${base.pathname}assets/`, '"./assets/')
     .replace(`"${base.pathname}search/manifest.json"`, '"./search/manifest.json"');
   const browsers = await findBrowsers(config);
+  const published: SearchManifest = JSON.parse(await readFile(join(output, "search/manifest.json"), "utf8"));
+  const updatedSearch = join(work, "updated-search");
+  const empty = { title: [], description: [], headings: [], body: [], code: [] };
+  const updated = await writeSearchData(updatedSearch, [
+    { ...empty, id: "new-title", title: [["dns", 1]] },
+    { ...empty, id: "new-body", body: [["dns", 1]] },
+  ], [
+    { id: "new-title", title: "DNS after publication", description: "", published: "", url: "/new-title.html" },
+    { id: "new-body", title: "Another new article", description: "", published: "", url: "/new-body.html" },
+  ]);
+  const updatedFiles = new Set([updated.documents, ...updated.text.map(({ file }) => file)]);
   return Promise.all(browsers.map(async (browser) => {
     let loadedFullText = false;
-    let failedIndex = false;
-    let failedManifest = false;
-    let failedDocuments = false;
+    const requests = new Map<string, number>();
+    const requestCount = (mode: string, file: string) => requests.get(`${mode}/${file}`) ?? 0;
+    const failedIndexes = new Set<string>();
     let processResult: (observation: BrowserObservation) => void;
     let processError: (error: Error) => void;
     const result = new Promise<BrowserObservation>((resolve, reject) => {
@@ -341,31 +410,42 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
           else processResult(observation);
           return;
         }
-        const mode = /^\/(live|limited|stale|creation|runtime|startup-timeout|response-timeout|fetch|unsupported|manifest|documents)\/(?:(assets|search)\/([\w.-]+))?$/
+        const mode = /^\/(live|limited|stale|creation|runtime|startup-timeout|response-timeout|fetch|unsupported|manifest|documents|updates|legacy|incompatible)\/(?:(assets|search)\/([\w.-]+))?$/
           .exec(request.url ?? "");
         if (mode) {
           const [, name, directory, file] = mode;
+          const versionTest = ["updates", "legacy", "incompatible"].includes(name);
           if (!directory) {
             const setup = 'localStorage.clear(); localStorage.setItem("blog-interface-language", "en");' +
               (name === "limited" ? "Intl.Segmenter = undefined;" :
-                (["live", "manifest", "documents"].includes(name) ? "" : `(${setUpWorkerFailure})(${JSON.stringify(name)});`));
+                (versionTest || ["live", "manifest", "documents"].includes(name) ? "" : `(${setUpWorkerFailure})(${JSON.stringify(name)});`));
             return reply(html.replace("</head>", `<script>${setup}</script></head>`), "text/html");
           }
+          const count = requestCount(name, file) + 1;
+          requests.set(`${name}/${file}`, count);
           if (name === "limited" && (/^search-worker/.test(file) || /^(text|code)-/.test(file))) loadedFullText = true;
-          if (name === "fetch" && !failedIndex && /^text-/.test(file)) {
-            failedIndex = true;
+          if ((name === "fetch" || versionTest) && /^text-/.test(file) && !failedIndexes.has(name)) {
+            failedIndexes.add(name);
             response.writeHead(503, { "Cache-Control": "no-store" }).end();
             return;
           }
-          if (name === "manifest" && !failedManifest && file === "manifest.json") {
-            failedManifest = true;
+          if ((file === "manifest.json" && ((name === "manifest" && count === 1) || (name === "updates" && count === 2))) ||
+              (name === "documents" && file === published.documents && count === 1) ||
+              (name === "updates" && file === updated.documents && count === 1)) {
             response.writeHead(503, { "Cache-Control": "no-store" }).end();
             return;
           }
-          if (name === "documents" && !failedDocuments && /^documents-/.test(file)) {
-            failedDocuments = true;
-            response.writeHead(503, { "Cache-Control": "no-store" }).end();
-            return;
+          if (file === "manifest.json") {
+            const manifest = !versionTest || count === 1 ? published
+              : name === "incompatible" ? { ...published, version: published.version + 1 } : updated;
+            response.setHeader("Cache-Control", "public, max-age=3600");
+            return reply(JSON.stringify(name === "legacy" ? { ...manifest, generation: undefined } : manifest), "application/json");
+          }
+          if (name === "updates" && file === updated.documents && count === 2) {
+            return reply("[{}]", "application/json");
+          }
+          if (versionTest && updatedFiles.has(file)) {
+            return reply(await readFile(join(updatedSearch, file), "utf8"), "application/json");
           }
           return reply(await readFile(join(output, directory, file), "utf8"), mediaTypes[extname(file)]);
         }
@@ -379,6 +459,15 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
       const { port } = server.address() as { port: number };
       const observation = await withBrowser(browser, join(work, `ui-${browser.name}`), config.timeout,
         new AbortController().signal, ({ visit }) => visit(`http://127.0.0.1:${port}/`, result));
+      for (const [mode, manifests, oldDocuments, newDocuments] of [
+        ["live", 1, 1, 0], ["fetch", 2, 1, 0], ["updates", 5, 1, 3], ["legacy", 2, 1, 1],
+        ["incompatible", 2, 1, 0], ["manifest", 2, 1, 0], ["documents", 2, 2, 0],
+      ] as const) {
+        if (requestCount(mode, "manifest.json") !== manifests ||
+            requestCount(mode, published.documents) !== oldDocuments || requestCount(mode, updated.documents) !== newDocuments) {
+          throw new Error(`${browser.name}: unexpected manifest or metadata requests in ${mode}`);
+        }
+      }
       return { ...observation, name: browser.name, fallback: { ...observation.fallback, loadedFullText } };
     } finally {
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));

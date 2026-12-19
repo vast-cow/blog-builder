@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { createIndex, fieldsFor } from "./engine.ts";
 import type { IndexedDocument } from "./engine.ts";
-import { searchFields } from "./types.ts";
+import { searchFields, searchManifestVersion } from "./types.ts";
 import type { DisplayDocument, SearchKind, SearchManifest, SearchShard, SegmentedDocument } from "./types.ts";
 
 const targetSize = 64 * 1024;
@@ -112,14 +112,18 @@ export function splitIndex(documents: readonly SegmentedDocument[], kind: Search
   return chunks;
 }
 
+function contentHash(json: string): string {
+  return createHash("sha256").update(json).digest("hex").slice(0, 16);
+}
+
 function hashedName(stem: string, json: string): string {
-  return `${stem}-${createHash("sha256").update(json).digest("hex").slice(0, 16)}.json`;
+  return `${stem}-${contentHash(json)}.json`;
 }
 
 export async function writeSearchData(directory: string, documents: SegmentedDocument[], display: DisplayDocument[]) {
   await mkdir(directory, { recursive: true });
   const json = JSON.stringify(display);
-  const manifest: SearchManifest = { version: 1, documents: hashedName("documents", json), text: [], code: [] };
+  const manifest: SearchManifest = { version: searchManifestVersion, documents: hashedName("documents", json), text: [], code: [] };
   await writeFile(join(directory, manifest.documents), json);
   for (const kind of ["text", "code"] as const) {
     for (const { shard, json: data } of splitIndex(documents, kind)) {
@@ -127,6 +131,7 @@ export async function writeSearchData(directory: string, documents: SegmentedDoc
       await writeFile(join(directory, shard.file), data);
     }
   }
+  manifest.generation = contentHash(JSON.stringify(manifest));
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest));
   return manifest;
 }

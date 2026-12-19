@@ -23,8 +23,11 @@ export interface DisplayDocument {
   url: string;
 }
 
+export const searchManifestVersion = 1;
+
 export interface SearchManifest {
   version: number;
+  generation?: string;
   documents: string;
   text: SearchShard[];
   code: SearchShard[];

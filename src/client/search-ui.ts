@@ -1,4 +1,6 @@
 import type { SearchHit } from "../search/engine.ts";
+import { sameSearchGeneration } from "../search/manifest.ts";
+import { searchManifestVersion } from "../search/types.ts";
 import type { DisplayDocument, SearchManifest } from "../search/types.ts";
 import type { Label } from "./labels.ts";
 import { appendHighlightedText, highlightTerms } from "./search-highlight.ts";
@@ -8,8 +10,8 @@ import type { WorkerRequest, WorkerResponse } from "./worker-protocol.ts";
 
 const orderKey = "blog-search-order";
 const workerTimeout = 15_000;
-type FullTextState = "normal" | "unsupported" | "failed";
-type SearchState = "loading" | "error" | "recent" | "searching" | "complete" | "title-only";
+type FullTextState = "normal" | "unsupported" | "failed" | "reload";
+type SearchState = "loading" | "error" | "recent" | "searching" | "complete" | "title-only" | "reload";
 
 function readOrder(): SearchOrder {
   try {
@@ -33,13 +35,13 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   const manifestUrl = new URL(dialog.dataset.manifest!, location.href);
   const base = new URL(".", manifestUrl).href;
 
-  let documents: DisplayDocument[] = [];
-  let manifest: SearchManifest | undefined;
-  let loading: Promise<void> | undefined;
+  let data: { manifest: SearchManifest; documents: DisplayDocument[] } | undefined;
+  let loading = false;
   let worker: Worker | undefined;
   let workerReady = false;
-  let fullTextState: FullTextState =
+  const supportedState =
     typeof globalThis.Intl?.Segmenter === "function" && typeof Worker === "function" ? "normal" : "unsupported";
+  let fullTextState: FullTextState = supportedState;
   let pendingRequest: WorkerRequest | undefined;
   let runningRequest: WorkerRequest | undefined;
   let requestId = 0;
@@ -54,7 +56,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   setFullTextState(fullTextState);
 
   function updateRetry() {
-    retry.hidden = !loadFailed && fullTextState !== "failed";
+    retry.hidden = loading || fullTextState === "reload" || (!loadFailed && fullTextState !== "failed");
   }
 
   function setFullTextState(state: FullTextState) {
@@ -73,6 +75,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     switch (state) {
       case "loading": message = translate("loading"); break;
       case "error": message = translate("searchError"); break;
+      case "reload": message = translate("searchReload"); break;
       case "recent": message = translate("latestArticles"); break;
       case "searching": message = count ? translate("titleSearching").replace("{titles}", titles()) : translate("searching"); break;
       case "complete": message = count
@@ -80,6 +83,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
         : translate("noResults"); break;
       case "title-only": message = count ? titles() : translate("noResults"); break;
     }
+    if (fullTextState === "reload" && state !== "reload") message += " " + translate("searchReload");
     status.dataset.state = state;
     if (status.textContent !== message) status.textContent = message;
   }
@@ -87,7 +91,6 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   function setStatus(state: SearchState, count = 0) {
     searchStatus = { state, count };
     renderStatus();
-    updateRetry();
   }
 
   function display(results: DisplayDocument[], terms: readonly string[] = []) {
@@ -104,24 +107,22 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   }
 
   function displayOrderedResults() {
-    if (!results) return;
-    const ordered = orderSearchResults(documents, results.titles, results.hits, selectedOrder);
+    if (!data || !results) return;
+    const ordered = orderSearchResults(data.documents, results.titles, results.hits, selectedOrder);
     display(ordered, results.terms ?? results.inputTerms);
     return ordered.length;
   }
 
-  function load() {
-    if (manifest) return Promise.resolve();
-    return loading ??= (async () => {
-      const response = await fetch(manifestUrl);
-      if (!response.ok) throw new Error("Could not load search manifest");
-      const data: SearchManifest = await response.json();
-      if (data.version !== 1) throw new Error("Unsupported search manifest");
-      const metadata = await fetch(new URL(data.documents, base));
-      if (!metadata.ok) throw new Error("Could not load search documents");
-      documents = await metadata.json();
-      manifest = data;
-    })().finally(() => { loading = undefined; });
+  async function loadDocuments(manifest: SearchManifest): Promise<DisplayDocument[]> {
+    const response = await fetch(new URL(manifest.documents, base));
+    if (!response.ok) throw new Error("Could not load search documents");
+    const documents: DisplayDocument[] = await response.json();
+    if (!Array.isArray(documents) || documents.some((post) => !post ||
+      typeof post.id !== "string" || typeof post.title !== "string" ||
+      typeof post.description !== "string" || typeof post.url !== "string" || typeof post.published !== "string")) {
+      throw new Error("Invalid search documents");
+    }
+    return documents;
   }
 
   function cancelInput() {
@@ -130,12 +131,16 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     return ++requestId;
   }
 
-  function degradeFullText(state: "unsupported" | "failed") {
+  function stopWorker() {
     worker?.terminate();
     worker = undefined;
     workerReady = false;
     runningRequest = undefined;
     clearTimeout(watchdog);
+  }
+
+  function degradeFullText(state: "unsupported" | "failed") {
+    stopWorker();
     setFullTextState(state);
     if (results) {
       results.hits = [];
@@ -209,7 +214,8 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
 
   function handleInput() {
     const id = cancelInput();
-    if (!dialog.open || composing || !manifest) return;
+    if (!dialog.open || composing || !data) return;
+    const { documents, manifest } = data;
     const raw = query.value.trim();
     if (!raw) {
       results = undefined;
@@ -226,23 +232,50 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
       return;
     }
     setStatus("searching", titles.length);
-    const data = manifest;
     debounce = setTimeout(() => {
-      pendingRequest = { id, query: raw, includeCode: code.checked, base, manifest: data };
+      pendingRequest = { id, query: raw, includeCode: code.checked, base, manifest };
       startWorker();
       sendPending();
     }, 200);
   }
 
   async function refresh() {
+    if (loading || fullTextState === "reload") return;
+    const previous = data;
+    loading = true;
     loadFailed = false;
-    if (!manifest) setStatus("loading");
+    updateRetry();
+    if (!previous) setStatus("loading");
     try {
-      await load();
+      const response = await fetch(manifestUrl, { cache: "no-cache" });
+      if (!response.ok) throw new Error("Could not load search manifest");
+      const manifest: SearchManifest = await response.json();
+      if (manifest.version !== searchManifestVersion) {
+        setFullTextState("reload");
+        if (previous) renderStatus();
+        else setStatus("reload");
+        return;
+      }
+      const documents = previous && sameSearchGeneration(previous.manifest, manifest)
+        ? previous.documents
+        : await loadDocuments(manifest);
+      cancelInput();
+      stopWorker();
+      if (documents !== previous?.documents) {
+        results = undefined;
+        list.replaceChildren();
+        if (composing) setStatus("loading");
+      }
+      data = { manifest, documents };
+      setFullTextState(supportedState);
+      if (previous && supportedState === "normal" && dialog.open) startWorker();
       handleInput();
     } catch {
       loadFailed = true;
-      if (dialog.open) setStatus("error");
+      if (!previous) setStatus("error");
+    } finally {
+      loading = false;
+      updateRetry();
     }
   }
 
@@ -266,13 +299,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     displayOrderedResults();
   });
   retry.addEventListener("click", () => {
-    if (loadFailed) {
-      void refresh();
-    } else if (fullTextState === "failed") {
-      setFullTextState("normal");
-      startWorker();
-      if (worker) handleInput();
-    }
+    if (loadFailed || fullTextState === "failed") void refresh();
   });
   dialog.addEventListener("close", () => {
     cancelInput();
@@ -283,7 +310,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
   return () => {
     if (!dialog.open) dialog.showModal();
     query.focus();
-    if (loadFailed) setStatus("error");
-    else void refresh();
+    if (data) handleInput();
+    else if (!loadFailed && fullTextState !== "reload") void refresh();
   };
 }

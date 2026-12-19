@@ -6,10 +6,12 @@ import { test } from "node:test";
 import { search } from "../site.config.ts";
 import { findBrowsers } from "../src/search/browsers.ts";
 import type { SearchConfig } from "../src/search/browsers.ts";
-import { createUnsplitIndex, splitIndex } from "../src/search/build.ts";
+import { createUnsplitIndex, splitIndex, writeSearchData } from "../src/search/build.ts";
 import { searchIndexes } from "../src/search/engine.ts";
+import { sameSearchGeneration } from "../src/search/manifest.ts";
 import { collectSegmentations } from "../src/search/segmentation.ts";
-import type { SearchDocument } from "../src/search/types.ts";
+import { searchManifestVersion } from "../src/search/types.ts";
+import type { DisplayDocument, SearchDocument, SegmentedDocument } from "../src/search/types.ts";
 import { createBuildFixture } from "./build-fixture.ts";
 
 const disabled = { chrome: false, chromium: false, firefox: false, webkitgtk: false };
@@ -49,6 +51,34 @@ function searchArticle(id: string, body: string): SearchDocument {
 }
 
 const cacheName = (id: string) => createHash("sha256").update(id).digest("hex") + ".json";
+
+test("search generations are deterministic and track metadata and index changes", async (t) => {
+  const { output } = await createBuildFixture(t);
+  const articles: DisplayDocument[] = [{ id: "test", title: "Title", description: "", published: "", url: "/test.html" }];
+  const documents: SegmentedDocument[] = [{
+    id: "test", title: [["title", 1]], description: [], headings: [], body: [["word", 1]], code: [["code", 1]],
+  }];
+  const first = await writeSearchData(output, documents, articles);
+  const { generation, ...legacy } = first;
+  assert.equal(legacy.version, searchManifestVersion);
+  assert.equal(generation, createHash("sha256").update(JSON.stringify(legacy)).digest("hex").slice(0, 16));
+  assert.deepEqual(await writeSearchData(output, documents, articles), first);
+  assert.ok(sameSearchGeneration(legacy, first));
+  assert.ok(sameSearchGeneration(first, legacy));
+  assert.ok(!sameSearchGeneration(legacy, { ...legacy, code: legacy.code.map((shard) => ({ ...shard, end: "z" })) }));
+
+  articles[0].description = "New description";
+  const changedMetadata = await writeSearchData(output, documents, articles);
+  assert.ok(!sameSearchGeneration(first, changedMetadata));
+  assert.ok(!sameSearchGeneration(legacy, changedMetadata));
+  assert.deepEqual(changedMetadata.text, first.text);
+  assert.deepEqual(changedMetadata.code, first.code);
+  documents[0].body = [["new", 1]];
+  const changedIndex = await writeSearchData(output, documents, articles);
+  assert.ok(!sameSearchGeneration(changedMetadata, changedIndex));
+  assert.equal(changedIndex.documents, changedMetadata.documents);
+  assert.deepEqual(JSON.parse(await readFile(join(output, "manifest.json"), "utf8")), changedIndex);
+});
 
 test("browser configuration failures and invalid responses preserve published output", { timeout: 60_000 }, async (t) => {
   const { directory, posts, output, cache, configure, build } = await createBuildFixture(t);
