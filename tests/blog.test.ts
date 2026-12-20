@@ -119,7 +119,7 @@ $$z^2$$
     const page = articlePage(siteBase(), {
       siteCss: "assets/static/site-test.css", siteJs: "assets/static/site-test.js",
       searchWorker: "assets/static/search-worker-test.js", icuModule: "assets/static/icu-test/tokenize.js",
-    }, article, body);
+    }, { title: "Technical Blog" }, article, body);
     const main = page.slice(page.indexOf("<main"), page.indexOf("</main>"));
     assert.doesNotMatch(main, /\b(?:href)?lang=|language-tag|class="translation"/);
     const diagramIds = Array.from(html.matchAll(/\sid="(mermaid-diagram-[^"]+)"/g), (match) => match[1]);

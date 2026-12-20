@@ -1,13 +1,13 @@
-import { site } from "../../site.config.ts";
 import { articleUrl, listFilename, pageSize } from "../build/posts.ts";
+import type { SiteConfiguration } from "../build/site-configuration.ts";
 import type { ParsedArticle } from "../markdown/markdown.ts";
 import { escapeHtml } from "./html.ts";
 
 const xmlDeclaration = '<?xml version="1.0" encoding="UTF-8"?>';
-const xml = (value: string) => escapeHtml(value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ""));
+const xml = (value: string) => escapeHtml(value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF\uFFFE\uFFFF]/gu, ""));
 const absolute = (base: URL, path: string) => xml(new URL("." + path, base).href);
 
-export function rss(base: URL, articles: ParsedArticle[]) {
+export function rss(base: URL, site: SiteConfiguration, articles: ParsedArticle[]) {
   const items = articles.slice(0, pageSize).map(({ post, title }) => {
     const url = absolute(base, articleUrl(post.id));
     return `<item><title>${xml(title)}</title><link>${url}</link><guid>${url}</guid>

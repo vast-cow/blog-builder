@@ -1,5 +1,5 @@
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { search, siteBase } from "../../site.config.ts";
 import { parseArticle, renderArticle } from "../markdown/markdown.ts";
 import type { RenderedArticle } from "../markdown/markdown.ts";
@@ -15,6 +15,7 @@ import { writeAssets, writeMathAssets } from "./assets.ts";
 import { cloudflareHeaders } from "./cache-policy.ts";
 import { cache, output, root, runBuildOperation } from "./operation.ts";
 import { articleFilename, articleUrl, listFilename, loadPosts, pageSize } from "./posts.ts";
+import { loadSiteConfiguration } from "./site-configuration.ts";
 
 const searchCache = join(cache, "search");
 
@@ -37,10 +38,13 @@ async function publish(staging: string, work: string) {
 
 await runBuildOperation("Build", async (signal) => {
   const start = performance.now();
+  const contentDirectory = resolve(root, process.env.BLOG_CONTENT_DIR ?? "");
+  const site = await loadSiteConfiguration(contentDirectory, new Date());
+  signal.throwIfAborted();
   const base = siteBase();
   const browsers = await findBrowsers(search, signal);
   signal.throwIfAborted();
-  const posts = await loadPosts(join(root, "posts"));
+  const posts = await loadPosts(join(contentDirectory, "posts"));
   signal.throwIfAborted();
   const work = await mkdtemp(join(cache, "build-"));
   let published = false;
@@ -85,13 +89,15 @@ await runBuildOperation("Build", async (signal) => {
 
     for (const [index, article] of articles.entries()) {
       await save(articleFilename(article.post.id), articlePage(
-        base, assets, article, bodies[index], articles[index - 1], articles[index + 1],
+        base, assets, site, article, bodies[index], articles[index - 1], articles[index + 1],
       ));
     }
-    for (let page = 1; page <= pages; page++) await save(listFilename(page), articlesPage(base, assets, articles, page));
+    for (let page = 1; page <= pages; page++) {
+      await save(listFilename(page), articlesPage(base, assets, site, articles, page));
+    }
     for (const [filename, contents] of [
-      ["404.html", notFoundPage(base, assets)],
-      ["feed.xml", rss(base, articles)],
+      ["404.html", notFoundPage(base, assets, site)],
+      ["feed.xml", rss(base, site, articles)],
       ["sitemap.xml", sitemap(base, articles, pages)],
       ["_headers", cloudflareHeaders(base)],
     ]) await save(filename, contents);

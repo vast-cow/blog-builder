@@ -30,14 +30,16 @@ export async function createBuildFixture(t: TestContext, includeArticles = false
     configure(search: SearchConfig) {
       return writeFile(join(directory, "site.config.ts"), config + `\nObject.assign(search, ${JSON.stringify(search)});\n`);
     },
-    build(args: string[] = [], path = process.env.PATH) {
+    build(args: string[] = [], options: { path?: string; contentDirectory?: string } = {}) {
       return spawnSync(process.execPath, ["src/build/main.ts", ...args], {
-        cwd: directory, env: { ...process.env, PATH: path }, encoding: "utf8", timeout: 110_000,
+        cwd: directory,
+        env: { ...process.env, PATH: options.path ?? process.env.PATH, BLOG_CONTENT_DIR: options.contentDirectory },
+        encoding: "utf8", timeout: 110_000,
       });
     },
     startBuild(args: string[] = []) {
       return spawn(process.execPath, ["src/build/main.ts", ...args], {
-        cwd: directory, stdio: ["ignore", "pipe", "pipe"],
+        cwd: directory, env: { ...process.env, BLOG_CONTENT_DIR: undefined }, stdio: ["ignore", "pipe", "pipe"],
       });
     },
   };

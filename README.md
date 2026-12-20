@@ -7,11 +7,33 @@ npm ci
 npm run preview
 ```
 
-Open http://localhost:4173/. Edit the site title in `site.config.ts`. Set `BLOG_PUBLIC_URL` to the site's public base URL before running `npm run build`, then publish `dist/` to a static web server.
+Open http://localhost:4173/. Set `BLOG_PUBLIC_URL` to the site's public base URL before running `npm run build`, then publish `dist/` to a static web server.
 
 Run `npm run check` for type checking, `npm test` for automated verification, or `npm run clean` to remove the build output and cache. Tests use dedicated articles and temporary build directories. The browser tests run in every enabled search browser.
 
 On Linux, `npm run build` and `npm run clean` require the util-linux `flock` command on `PATH`. Only one build or clean can run at a time. After a forced termination on Linux, the next build or clean restores any previous output left mid-replacement and removes abandoned build work.
+
+## Content directory and site settings
+
+The builder reads `posts/*.md` and optional `site.yaml` from `BLOG_CONTENT_DIR`. Use an absolute path or a path relative to the builder root. When the variable is unset, the builder root is the content directory. The generated site and cache live under the builder in `dist/` and `.cache/`.
+
+With `blog-posts` checked out next to the builder, run these commands from the builder after `npm ci` and [search browser setup](#search-browsers).
+
+```sh
+BLOG_CONTENT_DIR=../blog-posts npm run preview
+BLOG_CONTENT_DIR=../blog-posts BLOG_PUBLIC_URL=https://example.com/ npm run build
+```
+
+To set the site name and add a footer copyright notice, create `site.yaml` next to `posts/`.
+
+```yaml
+title: "Vast Cow's Blog"
+copyright:
+  holder: "Vast Cow"
+  startYear: 2026
+```
+
+Provide a non-blank `title` or omit it to use `Technical Blog`. Omit `copyright` to hide the notice. If you include `copyright`, provide a non-blank `holder`. Its optional `startYear` must be a positive integer up to the build year in UTC. The notice shows the build year alone when `startYear` is omitted or matches it, and a year range otherwise. Rebuild to update the year. Invalid values, unsupported or duplicate keys, and YAML aliases fail the build.
 
 ## Search browsers
 

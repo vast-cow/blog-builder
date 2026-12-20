@@ -425,7 +425,7 @@ test("browser configuration failures and invalid responses preserve published ou
     if (script) await writeBrowser(wrapper, script);
     const timesOut = script?.startsWith("setInterval");
     await configure({ ...config, browsers, cache: false, timeout: timesOut ? 1000 : 5000 });
-    const result = build([], path);
+    const result = build([], { path });
     assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr);
     assert.match(result.stderr, error);
     if (browsers !== disabled) assert.match(result.stderr, /In site.config.ts/);

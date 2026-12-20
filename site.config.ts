@@ -1,5 +1,4 @@
 export const site = {
-  title: "Technical Blog",
   publicUrl: process.env.BLOG_PUBLIC_URL ?? "",
   previewUrl: "http://localhost:4173/",
 };
