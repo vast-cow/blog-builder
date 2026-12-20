@@ -94,7 +94,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
     try {
       return createIntlTokenizer();
     } catch {
-      const url = new URL("./icu/tokenize.js", import.meta.url);
+      const url = new URL(dialog.dataset.icu!, location.href);
       if (icuAttempts++) url.searchParams.set("retry", String(icuAttempts));
       const { createIcuTokenizer }: typeof import("../search/icu-tokenizer.ts") = await import(url.href);
       return createIcuTokenizer();
@@ -262,7 +262,7 @@ export function setupSearch(dialog: HTMLDialogElement, translate: (label: Label)
 
   function startWorker(search: ActiveSearch) {
     if (worker) return worker;
-    const instance = new Worker(new URL("./search-worker.js", import.meta.url), { type: "module" });
+    const instance = new Worker(new URL(dialog.dataset.worker!, location.href), { type: "module" });
     worker = instance;
     instance.addEventListener("message", (event: MessageEvent<WorkerResponse>) => {
       const response = event.data;

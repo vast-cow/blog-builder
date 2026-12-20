@@ -116,7 +116,10 @@ $$z^2$$
       assert.ok(html.includes(`aria-label="Back to reference ${reference}"`));
       assert.ok(html.includes(`data-i18n-aria="footnoteBack" data-i18n-reference="${reference}"`));
     }
-    const page = articlePage(siteBase(), article, body);
+    const page = articlePage(siteBase(), {
+      siteCss: "assets/static/site-test.css", siteJs: "assets/static/site-test.js",
+      searchWorker: "assets/static/search-worker-test.js", icuModule: "assets/static/icu-test/tokenize.js",
+    }, article, body);
     const main = page.slice(page.indexOf("<main"), page.indexOf("</main>"));
     assert.doesNotMatch(main, /\b(?:href)?lang=|language-tag|class="translation"/);
     const diagramIds = Array.from(html.matchAll(/\sid="(mermaid-diagram-[^"]+)"/g), (match) => match[1]);
@@ -143,29 +146,30 @@ test("math assets cover every article across builds and disappear when all conve
 [^unused]: \(x^2\)`)),
   ]);
   const published = (file: string) => readFile(join(output, file), "utf8");
-  const assets = join(output, "assets");
-  let previousCss: string | undefined;
+  const assets = join(output, "assets/static");
+  let previousFiles: string[] | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = build();
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stderr, /^invalid\.md:6: Missing close brace\s*$/);
-    const css = await published("assets/mathjax.css");
+    const files = (await readdir(assets)).sort();
+    if (previousFiles) assert.deepEqual(files, previousFiles);
+    previousFiles = files;
+    const mathCss = files.find((file) => /^mathjax-[a-f0-9]{16}\.css$/.test(file));
+    assert.ok(mathCss);
+    const css = await readFile(join(assets, mathCss), "utf8");
+    assert.equal(mathCss, `mathjax-${createHash("sha256").update(css).digest("hex").slice(0, 16)}.css`);
     assert.match(css, /mjx-mfrac\s*\{/);
     assert.match(css, /mjx-msqrt\s*\{/);
-    if (previousCss !== undefined) assert.equal(css, previousCss);
-    previousCss = css;
-    const fonts = await readdir(join(assets, "fonts"));
-    assert.equal(fonts.length, 105);
-    const fontUrls = [...css.matchAll(/url\(([^)]+)\)/g)].map((match) => match[1]);
+    const fonts = files.find((file) => /^fonts-[a-f0-9]{16}$/.test(file));
+    assert.ok(fonts);
+    const fontUrls = [...css.matchAll(/url\("\.\/([^"]+)"\)/g)].map((match) => match[1]);
     assert.ok(fontUrls.length > 0);
-    for (const url of fontUrls) {
-      assert.match(url, /^"\.\/fonts\/[\w-]+\.woff2"$/);
-      assert.ok(fonts.includes(url.slice('"./fonts/'.length, -1)));
-    }
+    assert.deepEqual([...new Set(fontUrls)].sort(), (await readdir(join(assets, fonts))).sort().map((file) => `${fonts}/${file}`));
     const first = await published("first.html");
     const second = await published("second.html");
     for (const html of [first, second]) {
-      assert.match(html, /<link rel="stylesheet" href="\/blog\/nested\/assets\/mathjax\.css">/);
+      assert.ok(html.includes(`<link rel="stylesheet" href="/blog/nested/assets/static/${mathCss}">`));
       assert.doesNotMatch(html, /<svg|<script[^>]+src="[^"]*mathjax/i);
     }
     assert.equal((first.match(/jax="CHTML"[^>]*>/g) ?? []).length, 3);
@@ -175,14 +179,14 @@ test("math assets cover every article across builds and disappear when all conve
     assert.match(invalid, /<code>\\frac\{&lt;&amp;<\/code>/);
     assert.doesNotMatch(invalid, /<mjx-/);
     for (const file of ["invalid.html", "plain.html", "index.html", "404.html"]) {
-      assert.doesNotMatch(await published(file), /mathjax\.css/);
+      assert.doesNotMatch(await published(file), /mathjax-[\w-]+\.css/);
     }
   }
   await Promise.all([rm(join(posts, "first.md")), rm(join(posts, "second.md"))]);
   const result = build();
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stderr, /^invalid\.md:6: Missing close brace\s*$/);
-  assert.ok(!(await readdir(assets)).some((file) => file === "mathjax.css" || file === "fonts"));
+  assert.ok(!(await readdir(assets)).some((file) => /^(?:mathjax|fonts)-/.test(file)));
 });
 
 test("both index layouts retain the union of four batches and maximum counts per article and field", () => {
@@ -278,7 +282,7 @@ test("the fixture articles build with stable sources, static math and equivalent
   const listedUrls = [];
   for (let page = 1; page <= pages; page++) {
     const html = await readFile(join(output, listFilename(page)), "utf8");
-    assert.doesNotMatch(html, /article-filter|data-list-template|search-language|language-tag|\?lang=|mathjax\.css/);
+    assert.doesNotMatch(html, /article-filter|data-list-template|search-language|language-tag|\?lang=|mathjax-[\w-]+\.css/);
     listedUrls.push(...Array.from(html.matchAll(/<h2><a href="([^"]+)">/g), (match) => match[1]));
   }
   assert.deepEqual(listedUrls, urls);
@@ -302,8 +306,10 @@ test("the fixture articles build with stable sources, static math and equivalent
   assert.deepEqual(details.map(({ url }) => url), urls.toReversed());
   assert.ok(details.every((document) => Object.keys(document).join() === "title,description,url"));
   const searchDocs = posts.map((post) => parseArticle(post, () => {}).search);
-  const icu = await readdir(join(output, "assets/icu"));
-  assert.deepEqual(icu.sort(), ["LICENSE.txt", "icu_capi.wasm", "tokenize.js"]);
+  const assets = join(output, "assets/static");
+  const icu = (await readdir(assets)).find((file) => /^icu-[a-f0-9]{16}$/.test(file));
+  assert.ok(icu);
+  assert.deepEqual((await readdir(join(assets, icu))).sort(), ["LICENSE.txt", "icu_capi.wasm", "tokenize.js"]);
   const shards = new Map();
   for (const kind of searchKinds) {
     for (const [i, shard] of manifest[kind].entries()) {

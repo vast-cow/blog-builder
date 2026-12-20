@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join } from "node:path";
 import { gzipSync } from "node:zlib";
+import { previewCacheControl } from "../src/build/cache-policy.ts";
 import { findBrowsers, withBrowser } from "../src/search/browsers.ts";
 import type { SearchConfig } from "../src/search/browsers.ts";
 import { writeSearchData } from "../src/search/build.ts";
@@ -100,14 +101,18 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
 
   const live = await open("live");
   verify(live.links().length === 20 && live.status.getAttribute("aria-live") === "polite", "Recent articles or live status missing.");
-  const initial = Object.keys(await audit("live")).filter((file) => file.startsWith("search/")).sort();
+  const initialFiles = Object.keys(await audit("live"));
+  const initial = initialFiles.filter((file) => file.startsWith("search/")).sort();
   verify(initial.length === 2 && initial[0] === "search/manifest.json" && /^search\/recent-/.test(initial[1]),
     `Unexpected initial files: ${initial}`);
+  verify(!initialFiles.some((file) => /\/search-worker-/.test(file)), "Search Worker loaded before the first query.");
   live.setInput("DNS");
   await waitFor(() => live.state() === "searching" && live.links().length > 0, "provisional DNS titles");
   verify(live.marks("a").some((mark) => mark?.toLowerCase() === "dns"), "Provisional title is missing its highlight");
   await waitFor(() => live.state() === "complete", "final DNS results");
   verify(live.links().length >= 2, "DNS final results missing.");
+  verify(Object.keys(await audit("live")).some((file) => /^assets\/static\/search-worker-[\w-]+\.js$/.test(file)),
+    "Hashed Search Worker was not requested.");
 
   verify((await live.search("iostream")).length === 0, "Code matched when disabled.");
   verify(!Object.keys(await audit("live")).some((file) => /^search\/code-/.test(file)), "Code shards loaded before opt-in.");
@@ -130,13 +135,13 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     await observe(query, index % 2 === 0, order);
   }
   verify(live.marks("a").length === 0 && live.links().length === 0, "Punctuation-only input matched articles.");
-  verify(!Object.keys(await audit("live")).some((file) => /\/icu\//.test(file)), "Native Intl search loaded ICU.");
+  verify(!Object.keys(await audit("live")).some((file) => /\/icu-/.test(file)), "Native Intl search loaded ICU.");
   const cppResults = (await live.search("C++")).join();
   live.close();
 
   for (const mode of ["icu", "icu-init", "icu-retry"]) {
     const ui = await open(mode);
-    verify(!Object.keys(await audit(mode)).some((file) => /\/icu\//.test(file)), `${mode} fetched ICU before searching.`);
+    verify(!Object.keys(await audit(mode)).some((file) => /\/icu-/.test(file)), `${mode} fetched ICU before searching.`);
     if (mode === "icu-retry") {
       ui.setInput("C++");
       await waitFor(() => ui.state() === "error" && !ui.retry.hidden, "ICU network error");
@@ -149,7 +154,8 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
       verify((await ui.search("iostream", true)).length === 1, "ICU code search failed.");
       verify((await ui.search("DNS")).length >= 2, "ICU full-text search failed.");
     }
-    verify((await audit(mode))["assets/icu/icu_capi.wasm"].requests === (mode === "icu-retry" ? 2 : 1),
+    const wasm = Object.entries(await audit(mode)).filter(([file]) => /^assets\/static\/icu-[a-f0-9]{16}\/icu_capi\.wasm$/.test(file));
+    verify(wasm.length === 1 && wasm[0][1].requests === (mode === "icu-retry" ? 2 : 1),
       `${mode} did not load and reuse Wasm as expected.`);
     ui.close();
   }
@@ -165,7 +171,7 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
     "An outdated search replaced newer results.");
   stale.close();
 
-  for (const mode of ["creation", "runtime", "timeout", "fetch", "updates", "incompatible"]) {
+  for (const mode of ["creation", "runtime", "timeout", "worker-fetch", "fetch", "updates", "incompatible"]) {
     const ui = await open(mode);
     ui.setInput("DNS");
     await waitFor(() => ui.state() === "title-only" && !ui.retry.hidden, `${mode} title fallback`);
@@ -202,8 +208,7 @@ async function observeSearch(mixed: string): Promise<BrowserObservation> {
   }
 
   const scale = await open("scale");
-  const initialFiles = await audit("scale");
-  const initialDataBytes = Object.entries(initialFiles).filter(([file]) => file.startsWith("search/"))
+  const initialDataBytes = Object.entries(await audit("scale")).filter(([file]) => file.startsWith("search/"))
     .reduce((sum, [, file]) => sum + file.bytes, 0);
   const started = performance.now();
   await scale.search("benchmark");
@@ -390,19 +395,24 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
         const [, mode, directory, ...rest] = path.split("/");
         const file = rest.join("/");
         if (!directory) return reply("text/html", html.replace("</head>", `<script>(${setUp})(${JSON.stringify(mode)});</script></head>`));
-        if (!["assets", "search"].includes(directory) || !/^(?:icu\/)?[\w.-]+$/.test(file)) {
+        const served = directory === "assets"
+          ? /^static\/(?:icu-[a-f0-9]{16}\/)?[\w-]+\.(?:css|js|wasm)$/.test(file)
+          : directory === "search" && /^[\w-]+\.json$/.test(file);
+        if (!served) {
           response.writeHead(404).end();
           return;
         }
         const audit = requests[mode] ??= {};
-        const entry = audit[`${directory}/${file}`] ??= { requests: 0, bytes: 0 };
+        const relativePath = `${directory}/${file}`;
+        const entry = audit[relativePath] ??= { requests: 0, bytes: 0 };
         const count = ++entry.requests;
         const nextGeneration = mode === "updates" && (audit["search/manifest.json"]?.requests ?? 0) >= 3;
         if (
           (file === "manifest.json" && ((mode === "manifest" && count === 1) || (mode === "updates" && count === 2))) ||
           (mode === "recent" && file === published.recent && count === 1) ||
           (mode === "updates" && file === updated.recent && count === 1) ||
-          (mode === "icu-retry" && file === "icu/icu_capi.wasm" && count === 1)
+          (mode === "icu-retry" && file.endsWith("/icu_capi.wasm") && count === 1) ||
+          (mode === "worker-fetch" && file.startsWith("static/search-worker-") && count === 1)
         ) {
           response.writeHead(503, { "Cache-Control": "no-store" }).end();
           return;
@@ -427,7 +437,7 @@ export async function checkBrowserSearch(config: SearchConfig, base: URL, output
         entry.bytes += contents.length;
         response.writeHead(200, {
           "Content-Type": mediaTypes[extname(file)], "Content-Encoding": "gzip", "Content-Length": contents.length,
-          "Cache-Control": file === "manifest.json" ? "public, max-age=3600" : "no-store",
+          "Cache-Control": file === "manifest.json" ? "public, max-age=3600" : previewCacheControl(relativePath, 200),
         }).end(contents);
       } catch (error) {
         response.writeHead(500).end(String(error));

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
@@ -265,6 +265,85 @@ test("search generations are deterministic and track metadata and index changes"
   assert.deepEqual(changedIndex.details, changedMetadata.details);
   assert.equal(changedIndex.recent, changedMetadata.recent);
   assert.deepEqual(JSON.parse(await readFile(join(output, "manifest.json"), "utf8")), changedIndex);
+});
+
+test("static URLs track asset changes and cache rules use the public path", { timeout: 30_000 }, async (t) => {
+  const { build, configure, directory, output, posts } = await createBuildFixture(t);
+  const browser = join(directory, "browser");
+  await configure({ ...config, browsers: { ...disabled, chrome: browser } });
+  await writeBrowser(browser, respond);
+  await appendFile(join(directory, "site.config.ts"), '\nsite.publicUrl = "https://example.com/blog/nested";\n');
+  await writeFile(join(posts, "first.md"), article("Published text"));
+  const base = "/blog/nested/";
+  const assets = join(output, "assets/static");
+  const published = (file: string) => readFile(join(output, file), "utf8");
+  const rebuild = () => {
+    const result = build();
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  };
+  const paths = async () => (await readdir(assets, { recursive: true })).sort();
+  const pages = async () => {
+    const html = await published("index.html");
+    const path = (attribute: string, pattern: string) => {
+      const match = html.match(new RegExp(`${attribute}="${base}assets/static/(${pattern})"`));
+      assert.ok(match, `Missing hashed ${attribute} in the index page.`);
+      return match[1];
+    };
+    return {
+      css: path("href", "site-[a-f0-9]{16}\\.css"),
+      js: path("src", "site-[A-Z0-9]{8}\\.js"),
+      worker: path("data-worker", "search-worker-[A-Z0-9]{8}\\.js"),
+      icu: path("data-icu", "icu-[a-f0-9]{16}/tokenize\\.js"),
+    };
+  };
+
+  rebuild();
+  const first = await pages();
+  const files = await paths();
+  for (const path of Object.values(first)) assert.ok(files.includes(join(...path.split("/"))));
+  const search = await published("search/manifest.json");
+  const headers = await published("_headers");
+  const longCache = "public, max-age=31536000, immutable";
+  assert.equal(headers, [
+    ...["assets/static/*", "search/recent-*.json", "search/details-*.json", "search/title-*.json",
+      "search/text-*.json", "search/code-*.json"].map((path) => `${base}${path}\n  Cache-Control: ${longCache}\n`),
+    `${base}search/manifest.json\n  Cache-Control: no-cache\n`,
+  ].join("\n"));
+
+  await writeFile(join(posts, "second.md"), article("Added article"));
+  rebuild();
+  assert.deepEqual(await paths(), files);
+  assert.deepEqual(await pages(), first);
+  assert.notEqual(await published("search/manifest.json"), search);
+
+  await appendFile(join(directory, "src/styles/site.css"), "\nbody { outline: 1px solid; }\n");
+  rebuild();
+  const styled = await pages();
+  const cssHash = createHash("sha256").update(await readFile(join(assets, styled.css))).digest("hex").slice(0, 16);
+  assert.equal(styled.css, `site-${cssHash}.css`);
+  assert.notEqual(styled.css, first.css);
+  assert.deepEqual({ ...styled, css: first.css }, first);
+
+  const titleSource = join(directory, "src/client/title-search.ts");
+  await appendFile(titleSource, '\nconsole.info("Updated title search");\n');
+  rebuild();
+  const scripted = await pages();
+  assert.notEqual(scripted.js, styled.js);
+  assert.deepEqual({ ...scripted, js: styled.js }, styled);
+  const changed = await paths();
+  for (const prefix of ["search-ui-", "title-search-"]) {
+    const oldChunk = files.find((file) => file.startsWith(prefix));
+    const newChunk = changed.find((file) => file.startsWith(prefix));
+    assert.ok(oldChunk && newChunk && oldChunk !== newChunk);
+  }
+
+  await appendFile(titleSource, "\nconst =\n");
+  const failed = build();
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /title-search\.ts/);
+  assert.deepEqual(await paths(), changed);
+  assert.deepEqual(await pages(), scripted);
+  assert.equal(await published("_headers"), headers);
 });
 
 test("details use fixed-size batches in ascending ID order and preserve same-date article order", async (t) => {

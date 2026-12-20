@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import { site, siteBase } from "../../site.config.ts";
+import { previewCacheControl } from "./cache-policy.ts";
 
 const directory = fileURLToPath(new URL("../../dist/", import.meta.url));
 const preview = new URL(site.previewUrl);
@@ -42,7 +43,8 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
   }
   const path = new URL(request.url ?? "/", preview).pathname;
   let file = fileFor(path);
-  let contents = file ? await readFile(join(directory, file)).catch((error: NodeJS.ErrnoException) => {
+  const source = file && join(directory, file);
+  let contents = source && source !== join(directory, "_headers") ? await readFile(source).catch((error: NodeJS.ErrnoException) => {
     if (["ENOENT", "ENOTDIR", "EISDIR"].includes(error.code ?? "")) return;
     throw error;
   }) : undefined;
@@ -55,8 +57,7 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
   const font = extension === ".woff2";
   response.setHeader("Content-Type", mediaTypes[extension] ?? "application/octet-stream");
   response.setHeader("Vary", "Accept-Encoding");
-  response.setHeader("Cache-Control", /^search\/(?:recent|title|text|code|details)-[a-f0-9]{16}\.json$/.test(file!)
-    ? "public, max-age=31536000, immutable" : font ? "public, max-age=86400" : "no-cache");
+  response.setHeader("Cache-Control", previewCacheControl(file!, response.statusCode));
   if (!font && contents.byteLength > 512 && /(?:^|,\s*)gzip(?:\s*;\s*q=(?!0(?:\.0*)?(?:\s*,|$))[\d.]+)?(?:\s*,|$)/i.test(request.headers["accept-encoding"] ?? "")) {
     contents = await compress(contents);
     response.setHeader("Content-Encoding", "gzip");

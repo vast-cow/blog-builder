@@ -1,4 +1,5 @@
 import { site } from "../../site.config.ts";
+import type { AssetPaths } from "../build/assets.ts";
 import { articleUrl, listFilename, pageSize } from "../build/posts.ts";
 import type { Post } from "../build/posts.ts";
 import { english } from "../client/labels.ts";
@@ -10,10 +11,11 @@ import { escapeHtml as h } from "./html.ts";
 export const publicPath = (base: URL, path = "/") => base.pathname + path.replace(/^\//, "");
 const label = (key: Label) => `<span data-i18n="${key}">${english[key]}</span>`;
 
-function searchDialog(base: URL) {
+function searchDialog(base: URL, assets: AssetPaths) {
   const orders = Object.entries(searchOrderLabels).map(([value, key]) =>
     `<option value="${value}" data-i18n="${key}">${english[key]}</option>`).join("");
-  return `<dialog id="search-dialog" class="search-dialog" data-manifest="${h(publicPath(base, "/search/manifest.json"))}" aria-labelledby="search-heading">
+  return `<dialog id="search-dialog" class="search-dialog" data-manifest="${h(publicPath(base, "/search/manifest.json"))}"
+  data-worker="${h(publicPath(base, assets.searchWorker))}" data-icu="${h(publicPath(base, assets.icuModule))}" aria-labelledby="search-heading">
   <div class="dialog-header"><h2 id="search-heading" data-i18n="search">Search</h2>
     <form method="dialog"><button type="submit" data-i18n="close">Close</button></form></div>
   <label class="search-label" for="search-query" data-i18n="searchQuery">Search articles</label>
@@ -34,7 +36,7 @@ function searchDialog(base: URL) {
 </dialog>`;
 }
 
-function layout(base: URL, title: string, description: string, content: string, canonical?: string, hasMath = false) {
+function layout(base: URL, assets: AssetPaths, title: string, description: string, content: string, canonical?: string, mathCss?: string) {
   const path = (value: string) => h(publicPath(base, value));
   return `<!doctype html>
 <html lang="en">
@@ -45,9 +47,9 @@ function layout(base: URL, title: string, description: string, content: string, 
 <title>${h(title)}</title>
 ${canonical ? `<link rel="canonical" href="${h(new URL("." + canonical, base).href)}">` : ""}
 <link rel="alternate" type="application/rss+xml" title="${h(site.title)}" href="${path("/feed.xml")}">
-<link rel="stylesheet" href="${path("/assets/site.css")}">${hasMath ? `
-<link rel="stylesheet" href="${path("/assets/mathjax.css")}">` : ""}
-<script type="module" src="${path("/assets/site.js")}"></script>
+<link rel="stylesheet" href="${path(assets.siteCss)}">${mathCss ? `
+<link rel="stylesheet" href="${path(mathCss)}">` : ""}
+<script type="module" src="${path(assets.siteJs)}"></script>
 </head>
 <body>
 <a class="skip-link" href="#main-content" data-i18n="skip">Skip to content</a>
@@ -62,7 +64,7 @@ ${canonical ? `<link rel="canonical" href="${h(new URL("." + canonical, base).hr
 </div></header>
 <main class="shell" id="main-content">${content}</main>
 <footer class="site-footer"><div class="shell"><a href="${path("/feed.xml")}" data-i18n="rss">RSS feed</a></div></footer>
-${searchDialog(base)}
+${searchDialog(base, assets)}
 <dialog id="diagram-dialog" class="diagram-dialog" aria-label="Zoom diagram" data-i18n-aria="zoomDiagram">
   <form method="dialog"><label>${label("zoomLevel")} <input type="range" min="100" max="350" step="25" value="100"></label><button type="submit" data-i18n="close">Close</button></form>
   <div class="diagram-full" tabindex="0"></div>
@@ -87,7 +89,7 @@ function articleHref(base: URL, post: Post) {
 
 const listPath = (page: number) => page === 1 ? "/" : "/" + listFilename(page);
 
-export function articlesPage(base: URL, articles: ParsedArticle[], page: number) {
+export function articlesPage(base: URL, assets: AssetPaths, articles: ParsedArticle[], page: number) {
   const pages = Math.max(1, Math.ceil(articles.length / pageSize));
   const listHref = (number: number) => h(publicPath(base, listPath(number)));
   const entries = articles.slice((page - 1) * pageSize, page * pageSize).map(({ post, titleHtml }) =>
@@ -104,12 +106,12 @@ export function articlesPage(base: URL, articles: ParsedArticle[], page: number)
   ${entries ? `<ol class="post-list">${entries}</ol>` : `<p data-i18n="emptyList">${english.emptyList}</p>`}
   ${pagination}
 </div>`;
-  return layout(base, page === 1 ? site.title : `${site.title} · ${page}`,
+  return layout(base, assets, page === 1 ? site.title : `${site.title} · ${page}`,
     "Recent articles", content, listPath(page));
 }
 
 export function articlePage(
-  base: URL, article: ParsedArticle, body: RenderedArticle,
+  base: URL, assets: AssetPaths, article: ParsedArticle, body: RenderedArticle,
   previous?: ParsedArticle, next?: ParsedArticle,
 ) {
   const { post } = article;
@@ -131,11 +133,12 @@ export function articlePage(
 <div class="article-layout">${toc}<div class="prose">${body.html}</div></div>
 </article>
 ${previous || next ? `<nav class="adjacent-posts">${adjacent(previous, "previousArticle")}${adjacent(next, "nextArticle")}</nav>` : ""}`;
-  return layout(base, `${article.title} · ${site.title}`, post.description, content, articleUrl(post.id), body.hasMath);
+  return layout(base, assets, `${article.title} · ${site.title}`, post.description, content,
+    articleUrl(post.id), body.hasMath ? assets.mathCss : undefined);
 }
 
-export function notFoundPage(base: URL) {
-  return layout(base, `404 · ${site.title}`, english.notFound, `<section class="not-found">
+export function notFoundPage(base: URL, assets: AssetPaths) {
+  return layout(base, assets, `404 · ${site.title}`, english.notFound, `<section class="not-found">
     <h1 data-i18n="notFound">Page not found</h1>
     <p data-i18n="notFoundDetail">${english.notFoundDetail}</p>
     <a href="${h(publicPath(base))}" data-i18n="returnHome">Browse articles</a>
