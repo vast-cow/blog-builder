@@ -204,7 +204,7 @@ export async function withBrowser<T>(
         switch (name) {
           case "chrome":
           case "chromium":
-            args = ["--headless", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+            args = ["--headless", "--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
               "--disable-dev-shm-usage", "--disable-breakpad", "--disable-crash-reporter",
               `--user-data-dir=${profile}`, url];
             break;
