@@ -100,6 +100,7 @@ await runBuildOperation("Build", async (signal) => {
       ["feed.xml", rss(base, site, articles)],
       ["sitemap.xml", sitemap(base, articles, pages)],
       ["_headers", cloudflareHeaders(base)],
+      ["_routes.json", JSON.stringify({ version: 1, include: [`${base.pathname}*.html`], exclude: [] }, null, 2) + "\n"],
     ]) await save(filename, contents);
 
     const manifest = await writeSearchData(join(staging, "search"), segmented, display, signal);

@@ -9,6 +9,7 @@ import { site, siteBase } from "../../site.config.ts";
 import { previewCacheControl } from "./cache-policy.ts";
 
 const directory = fileURLToPath(new URL("../../dist/", import.meta.url));
+const deploymentFiles = new Set(["_headers", "_routes.json"].map((file) => join(directory, file)));
 const preview = new URL(site.previewUrl);
 const basePath = siteBase().pathname;
 const compress = promisify(gzip);
@@ -44,7 +45,7 @@ async function respond(request: IncomingMessage, response: ServerResponse) {
   const path = new URL(request.url ?? "/", preview).pathname;
   let file = fileFor(path);
   const source = file && join(directory, file);
-  let contents = source && source !== join(directory, "_headers") ? await readFile(source).catch((error: NodeJS.ErrnoException) => {
+  let contents = source && !deploymentFiles.has(source) ? await readFile(source).catch((error: NodeJS.ErrnoException) => {
     if (["ENOENT", "ENOTDIR", "EISDIR"].includes(error.code ?? "")) return;
     throw error;
   }) : undefined;

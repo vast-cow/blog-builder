@@ -267,6 +267,22 @@ test("search generations are deterministic and track metadata and index changes"
   assert.deepEqual(JSON.parse(await readFile(join(output, "manifest.json"), "utf8")), changedIndex);
 });
 
+test("build limits Pages Functions to HTML URLs under the public base path", { timeout: 30_000 }, async (t) => {
+  const { build, configure, directory, output } = await createBuildFixture(t);
+  const browser = join(directory, "browser");
+  await configure({ ...config, browsers: { ...disabled, chrome: browser } });
+  await writeBrowser(browser, respond);
+  for (const [publicUrl, pattern] of [
+    ["https://example.com/", "/*.html"],
+    ["https://example.com/blog", "/blog/*.html"],
+  ]) {
+    const result = build([], { publicUrl });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const routes = await readFile(join(output, "_routes.json"), "utf8");
+    assert.deepEqual(JSON.parse(routes), { version: 1, include: [pattern], exclude: [] });
+  }
+});
+
 test("static URLs track asset changes and cache rules use the public path", { timeout: 30_000 }, async (t) => {
   const { build, configure, directory, output, posts } = await createBuildFixture(t);
   const browser = join(directory, "browser");

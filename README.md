@@ -49,6 +49,18 @@ The search dialog loads the 20 latest articles on open. Search uses separate tit
 
 ## Deploy to Cloudflare Pages
 
-With the search browsers available in your build environment, set `BLOG_PUBLIC_URL` to the deployed URL and run `npm run build`. Upload `dist/` to your Cloudflare Pages project. For a blog served at a path such as `/blog/`, place the generated site files under that path in the upload directory and keep the generated `_headers` at the upload directory root. The build prefixes the header rules and page URLs with the path from `BLOG_PUBLIC_URL`. [Cloudflare Pages Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/)
+With the search browsers available in your build environment, set `BLOG_PUBLIC_URL` to the deployed URL and run `npm run build`. For Direct Upload, run `wrangler pages deploy dist` from the project root so Wrangler finds `functions/`. Dragging and dropping `dist/` in the dashboard does not deploy the middleware. [Cloudflare Pages Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/#functions)
+
+With Pages Git integration, use the project root, set the build command to `npm run build`, and set the build output directory to `dist`. Set `BLOG_PUBLIC_URL` in the Pages build environment and make sure the article content and configured search browsers are available there. [Pages Git integration](https://developers.cloudflare.com/pages/get-started/git-integration/#configure-your-build-settings)
+
+For a blog served at a path such as `/blog/`, add a packaging step after the build to place the generated site files under `dist/blog/`. Keep `_headers` and `_routes.json` at the root of `dist/`. The build uses the path from `BLOG_PUBLIC_URL` for page URLs, header rules, and the Functions route.
+
+The middleware serves GET and HEAD requests for `.html` URLs without redirecting the browser. The generated `_routes.json` limits Functions invocations to `.html` URLs under the configured base path. These invocations count toward the Functions usage allowance. CSS, JavaScript, and search indexes are still served as static assets. [Pages Functions pricing](https://developers.cloudflare.com/pages/functions/pricing/)
+
+Check a valid article on a Pages preview deployment with a GET request. Substitute the preview deployment URL and an existing article path, including the blog subdirectory if applicable. Expect a direct `200` response.
+
+```sh
+curl -q -sS -o /dev/null -w '%{http_code}\n' https://PREVIEW.PROJECT.pages.dev/article.html
+```
 
 The generated `_headers` lets browsers cache content-hashed files under `assets/static/` and hashed search JSON for one year. The browser revalidates `search/manifest.json` to discover the current search index. HTML, RSS, and the sitemap use Pages' default revalidation. Local preview applies the same explicit cache rules to successful responses and uses `no-cache` for other files and 404s. [Pages headers](https://developers.cloudflare.com/pages/configuration/headers/) · [Pages serving and caching](https://developers.cloudflare.com/pages/configuration/serving-pages/)
