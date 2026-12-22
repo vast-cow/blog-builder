@@ -37,9 +37,9 @@ Provide a non-blank `title` or omit it to use `Technical Blog`. Omit `copyright`
 
 ## Search browsers
 
-The build uses installed browsers to segment articles. On Linux, install Google Chrome (`google-chrome` or `google-chrome-stable`), Chromium (`chromium` or `chromium-browser`), Firefox (`firefox`), and WebKitGTK's `MiniBrowser` to index vocabulary from all four. WebKitGTK also requires `Xvfb`. Install the distribution package that provides `MiniBrowser`, often a WebKitGTK development package.
+By default, the build uses Chromium (`chromium` or `chromium-browser`) and WebKitGTK's `MiniBrowser` to segment articles. On Linux, install Chromium, the distribution package that provides `MiniBrowser` (often a WebKitGTK development package), and `Xvfb` for WebKitGTK. The build always includes ICU4X, which is installed with the npm dependencies.
 
-Configure `search` in `site.config.ts`. Set each `search.browsers` entry to `true` to auto-detect it, `false` to disable it, or a string such as `"/opt/google/chrome/google-chrome"` to select an executable. The build requires at least one enabled browser and verifies that every enabled executable is available before it starts. If WebKitGTK is enabled, `Xvfb` must be on `PATH`. A browser failure leaves the previous `dist/` intact.
+Configure `search` in `site.config.ts`. Set each `search.browsers` entry to `true` to auto-detect its executable, `false` to disable it, or a string to select an executable path. Chrome and Firefox are optional. Enable `search.browsers.chrome` or `search.browsers.firefox` with `true` to detect `google-chrome` or `google-chrome-stable` for Chrome and `firefox` for Firefox, or specify a path such as `"/opt/google/chrome/google-chrome"` or `"/usr/bin/firefox"`. The build requires at least one enabled browser and verifies that every enabled executable is available before it starts. If WebKitGTK is enabled, `Xvfb` must be on `PATH`. A browser failure leaves the previous `dist/` intact.
 
 Set `search.concurrency` to limit simultaneous browsers and `search.timeout` to set the browser startup and per-batch deadlines in milliseconds. Uncached articles are transferred in batches targeting 1 MiB of UTF-8 JSON. A larger article travels in its own batch.
 

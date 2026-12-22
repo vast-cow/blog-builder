@@ -59,7 +59,7 @@ const cacheName = (id: string) => createHash("sha256").update(id).digest("hex") 
 async function interruptionFixture(t: TestContext) {
   const fixture = await createBuildFixture(t);
   const browser = join(fixture.directory, "browser");
-  await fixture.configure({ ...config, browsers: { ...disabled, chrome: browser } });
+  await fixture.configure({ ...config, browsers: { ...disabled, chromium: browser } });
   await writeBrowser(browser, respond);
   await writeFile(join(fixture.posts, "first.md"), article("Published text"));
   const result = fixture.build();
@@ -67,7 +67,7 @@ async function interruptionFixture(t: TestContext) {
   const preserved = [
     join(fixture.output, "first.html"),
     join(fixture.output, "search/manifest.json"),
-    join(fixture.cache, "search/chrome", cacheName("first")),
+    join(fixture.cache, "search/chromium", cacheName("first")),
     join(fixture.cache, "search/icu4x", cacheName("first")),
   ];
   const snapshot = () => Promise.all(preserved.map((path) => readFile(path, "utf8")));
@@ -206,7 +206,7 @@ test("a Linux build recovers the previous dist after SIGKILL during publication"
   await fixture.assertPreserved();
   await assert.rejects(lstat(backup), { code: "ENOENT" });
 
-  await fixture.configure({ ...config, browsers: { ...disabled, chrome: browser } });
+  await fixture.configure({ ...config, browsers: { ...disabled, chromium: browser } });
   const rebuilt = fixture.build();
   assert.equal(rebuilt.status, 0, rebuilt.stderr);
   assert.match(rebuilt.stdout, /Built 2 articles/);
@@ -270,7 +270,7 @@ test("search generations are deterministic and track metadata and index changes"
 test("build limits Pages Functions to HTML URLs under the public base path", { timeout: 30_000 }, async (t) => {
   const { build, configure, directory, output } = await createBuildFixture(t);
   const browser = join(directory, "browser");
-  await configure({ ...config, browsers: { ...disabled, chrome: browser } });
+  await configure({ ...config, browsers: { ...disabled, chromium: browser } });
   await writeBrowser(browser, respond);
   for (const [publicUrl, pattern] of [
     ["https://example.com/", "/*.html"],
@@ -286,7 +286,7 @@ test("build limits Pages Functions to HTML URLs under the public base path", { t
 test("static URLs track asset changes and cache rules use the public path", { timeout: 30_000 }, async (t) => {
   const { build, configure, directory, output, posts } = await createBuildFixture(t);
   const browser = join(directory, "browser");
-  await configure({ ...config, browsers: { ...disabled, chrome: browser } });
+  await configure({ ...config, browsers: { ...disabled, chromium: browser } });
   await writeBrowser(browser, respond);
   await appendFile(join(directory, "site.config.ts"), '\nsite.publicUrl = "https://example.com/blog/nested";\n');
   await writeFile(join(posts, "first.md"), article("Published text"));
@@ -407,30 +407,30 @@ test("browser configuration failures and invalid responses preserve published ou
       path: directory, error: /requirements: chromium .*firefox .*missing-firefox/ },
     { browsers: { ...disabled, webkitgtk: detected }, path: directory, error: /Xvfb \(required by webkitgtk\)/ },
     { browsers: { ...disabled, chrome: join(directory, "missing") }, error: /missing or cannot be executed/ },
-    { browsers: { ...disabled, chrome: wrapper }, script: "process.exit(42);", error: /exit code 42/ },
-    { browsers: { ...disabled, chrome: wrapper }, script: "setInterval(() => {}, 1000);", error: /timed out after 1000 ms/i },
-    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+    { browsers: { ...disabled, chromium: wrapper }, script: "process.exit(42);", error: /exit code 42/ },
+    { browsers: { ...disabled, chromium: wrapper }, script: "setInterval(() => {}, 1000);", error: /timed out after 1000 ms/i },
+    { browsers: { ...disabled, chromium: wrapper }, script: browserRequests + `
       const { batch } = await (await next()).json();
       await post({ batch, documents: [] });
     `, error: /expected segmentation for 2 article/i },
-    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+    { browsers: { ...disabled, chromium: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       await post({ batch, documents: documentsFor(documents).map((document) => ({ ...document, title: [["browser", 500]] })) });
     `, error: /token counts exceed the input length/i },
-    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+    { browsers: { ...disabled, chromium: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       await post({ batch, documents: documentsFor(documents).reverse() });
     `, error: /invalid segmentation document for first/i },
-    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+    { browsers: { ...disabled, chromium: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       const [first] = documentsFor(documents);
       await post({ batch, documents: [first, first] });
     `, error: /invalid segmentation document for second/i },
-    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+    { browsers: { ...disabled, chromium: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       await post({ batch: batch + 1, documents: documentsFor(documents) });
     `, error: /invalid segmentation response for batch 1/i },
-    { browsers: { ...disabled, chrome: wrapper }, script: browserRequests + `
+    { browsers: { ...disabled, chromium: wrapper }, script: browserRequests + `
       const { batch, documents } = await (await next()).json();
       const result = { batch, documents: documentsFor(documents) };
       await post(result);
@@ -445,7 +445,7 @@ test("browser configuration failures and invalid responses preserve published ou
     assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr);
     assert.match(result.stderr, error);
     if (browsers !== disabled) assert.match(result.stderr, /In site.config.ts/);
-    if (timesOut) assert.match(result.stdout, /0 cached, 2 to segment/);
+    if (timesOut) assert.match(result.stdout, /Search segmentation chromium \(.*\): 0 cached, 2 to segment/);
     assert.deepEqual(await readdir(output), ["existing.txt"]);
     assert.equal(await readFile(join(output, "existing.txt"), "utf8"), "previous output");
     assert.deepEqual(await readdir(cache).catch((error) => {
@@ -515,7 +515,7 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
   const fixture = await createBuildFixture(t);
   const { directory, posts, cache, output } = fixture;
   const wrapper = join(directory, "browser");
-  const browserConfig = { ...config, browsers: { ...disabled, chrome: wrapper } };
+  const browserConfig = { ...config, browsers: { ...disabled, chromium: wrapper } };
   const searchCache = join(cache, "search");
   await fixture.configure(browserConfig);
   await Promise.all([
@@ -528,21 +528,21 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
   assert.equal(result.status, 0, result.stderr);
 
   const published = await readFile(join(output, "search/manifest.json"), "utf8");
-  for (const name of ["chromium", "firefox", "webkitgtk", "unknown"]) {
+  for (const name of ["chrome", "firefox", "webkitgtk", "unknown"]) {
     const browserCache = join(searchCache, name);
     await mkdir(browserCache);
     for (const id of ["keep", "delete", "old-name"]) await writeFile(join(browserCache, cacheName(id)), id);
   }
-  const chrome = join(searchCache, "chrome");
+  const chromium = join(searchCache, "chromium");
   const target = join(directory, "unrelated-target");
-  const link = join(chrome, cacheName("linked"));
-  const subdirectory = join(chrome, cacheName("directory"));
+  const link = join(chromium, cacheName("linked"));
+  const subdirectory = join(chromium, cacheName("directory"));
   await Promise.all([
     writeFile(target, "target"),
     symlink(target, link),
     mkdir(subdirectory),
-    writeFile(join(chrome, "notes.json"), "notes"),
-    writeFile(join(chrome, cacheName("temporary") + ".tmp"), "temporary"),
+    writeFile(join(chromium, "notes.json"), "notes"),
+    writeFile(join(chromium, cacheName("temporary") + ".tmp"), "temporary"),
     rm(join(posts, "delete.md")),
     rename(join(posts, "old-name.md"), join(posts, "new-name.md")),
   ]);
@@ -560,15 +560,15 @@ test("cache cleanup removes obsolete hashes from known browser directories only 
   await writeBrowser(wrapper, respond);
   result = fixture.build();
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /1 cached, 1 to segment/);
+  assert.match(result.stdout, /Search segmentation chromium \(.*\): 1 cached, 1 to segment/);
   assert.match(result.stdout, /deleted 10 obsolete file/);
-  assert.deepEqual((await readdir(chrome)).sort(),
+  assert.deepEqual((await readdir(chromium)).sort(),
     [cacheName("keep"), cacheName("new-name"), cacheName("linked"), cacheName("directory"),
       "notes.json", cacheName("temporary") + ".tmp"].sort());
   assert.ok((await lstat(link)).isSymbolicLink());
   assert.ok((await lstat(subdirectory)).isDirectory());
   assert.equal(await readFile(target, "utf8"), "target");
-  for (const name of ["chromium", "firefox", "webkitgtk"]) {
+  for (const name of ["chrome", "firefox", "webkitgtk"]) {
     assert.deepEqual(await readdir(join(searchCache, name)), [cacheName("keep")]);
     assert.equal(await readFile(join(searchCache, name, cacheName("keep")), "utf8"), "keep");
   }
@@ -581,8 +581,8 @@ test("disabling the search cache bypasses reads, writes and cleanup even during 
   const { directory, posts, cache } = fixture;
   const wrapper = join(directory, "browser");
   const searchCache = join(cache, "search");
-  const chrome = join(searchCache, "chrome");
-  const browserConfig = { ...config, browsers: { ...disabled, chrome: wrapper } };
+  const chromium = join(searchCache, "chromium");
+  const browserConfig = { ...config, browsers: { ...disabled, chromium: wrapper } };
   await Promise.all([
     writeBrowser(wrapper, respond),
     writeFile(join(posts, "keep.md"), article("keep")),
@@ -592,7 +592,7 @@ test("disabling the search cache bypasses reads, writes and cleanup even during 
   function build(cached: number, pending: number, args: string[] = [], clean = false) {
     const result = fixture.build(args);
     assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr);
-    assert.match(result.stdout, new RegExp(`${cached} cached, ${pending} to segment`));
+    assert.match(result.stdout, new RegExp(`Search segmentation chromium \\(.*\\): ${cached} cached, ${pending} to segment`));
     assert.equal(result.stdout.includes("Search cache cleanup"), clean);
   }
 
@@ -608,8 +608,8 @@ test("disabling the search cache bypasses reads, writes and cleanup even during 
   await fixture.configure(browserConfig);
   build(0, 2, [], true);
   async function snapshot() {
-    return Promise.all((await readdir(chrome)).sort().map(async (file) => {
-      const path = join(chrome, file);
+    return Promise.all((await readdir(chromium)).sort().map(async (file) => {
+      const path = join(chromium, file);
       const { ino, mtimeNs, ctimeNs } = await lstat(path, { bigint: true });
       return { file, ino, mtimeNs, ctimeNs, contents: await readFile(path, "utf8") };
     }));
@@ -644,7 +644,7 @@ test("batch transfers count UTF-8 JSON bytes and isolate oversized articles", { 
   const documents = [first, second, searchArticle("third", padding.repeat(175_000)),
     searchArticle("fourth", padding.repeat(175_000)), searchArticle("oversized", padding.repeat(350_000)),
     searchArticle("last", "finish")];
-  const browserConfig = { ...config, browsers: { ...disabled, chrome: wrapper }, cache: false };
+  const browserConfig = { ...config, browsers: { ...disabled, chromium: wrapper }, cache: false };
   const options = { cacheDirectory: join(cache, "search"), workDirectory: work };
   const observe = (haltAt: number) => browserRequests + `
     const haltAt = ${haltAt};
@@ -679,7 +679,7 @@ test("batch transfers count UTF-8 JSON bytes and isolate oversized articles", { 
     collectSegmentations(documents, { ...browserConfig, cache: true, timeout: 1_000 }, options),
     /timed out after 1000 ms/i,
   );
-  const cached = await readdir(join(options.cacheDirectory, "chrome"));
+  const cached = await readdir(join(options.cacheDirectory, "chromium"));
   assert.deepEqual(cached.sort(), ["first", "second"].map(cacheName).sort());
 });
 
